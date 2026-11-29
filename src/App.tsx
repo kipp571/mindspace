@@ -867,7 +867,7 @@ return <ComingSoon title={active} eyebrow="MINDSPACE" description="This part of 
         </header>
 
         <div className="content-wrap">
-          <AmbientBackground />
+         <AmbientBackground section={active} />
 
           {renderContent()}
 
