@@ -1,15 +1,21 @@
-import { useEffect, useRef, useState } from 'react'
-import type { CSSProperties, ReactNode } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
+import type {
+  CSSProperties,
+  ReactNode,
+  PointerEvent as ReactPointerEvent
+} from 'react'
+import { createPortal } from 'react-dom'
 import AmbientBackground from './AmbientBackground'
+import AudioPlayer from './AudioPlayer'
 import {
   Activity, ArrowLeft, ArrowRight, BookOpen, Brain, CalendarDays, Check, ChevronDown,
-  CircleHelp, Clock, Compass, Heart, Home, Leaf, Menu, MessageCircle, Moon,
-  NotebookPen, Phone, RotateCcw, Search, Settings, ShieldCheck, Sparkles, Sun, Target,
-  Trash2, TrendingUp, X, Zap
+  CircleHelp, Clock, Compass, Download, Flame, Heart, Home, Leaf, Maximize2, Menu,
+  Minimize2, Moon, NotebookPen, Pencil, Phone, Pin, RotateCcw, Search, Settings,
+  ShieldCheck, Shuffle, Sparkles, Sun, Tag, Trash2, TrendingUp, X, Zap
 } from 'lucide-react'
 import type { LucideIcon } from 'lucide-react'
 
-type Section = 'Overview' | 'My Wellbeing' | 'Discover' | 'Assessments' | 'Psychology in Real Life' | 'Self-Care' | 'Journal' | 'Learn' | 'Progress' | 'Get Support'
+type Section = 'Overview' | 'My Wellbeing' | 'Discover' | 'Assessments' | 'Psychology in Real Life' | 'Self-Care' | 'Journal' | 'Learn' | 'Progress' | 'Get Support'| 'Settings'
 
 type CheckinRecord = {
   id: string
@@ -23,6 +29,11 @@ type JournalEntry = {
   id: string
   date: string
   text: string
+  title?: string
+  mood?: string
+  tags?: string[]
+  pinned?: boolean
+  edited?: string
 }
 
 const loadRecords = <T,>(key: string): T[] => {
@@ -48,6 +59,83 @@ const formatDate = (date: string) =>
     dateStyle: 'medium',
     timeStyle: 'short'
   })
+
+/* ---------------------------------------------------------------------
+   Shared helpers used by Journal and Progress
+--------------------------------------------------------------------- */
+
+const MOODS = [
+  { name: 'Good', emoji: '😊', score: 5 },
+  { name: 'Okay', emoji: '🙂', score: 4 },
+  { name: 'Neutral', emoji: '😐', score: 3 },
+  { name: 'Low', emoji: '😟', score: 2 },
+  { name: 'Difficult', emoji: '😣', score: 1 }
+]
+
+const moodScore = (name: string) => MOODS.find(m => m.name === name)?.score ?? 3
+const moodEmoji = (name?: string) => MOODS.find(m => m.name === name)?.emoji ?? ''
+
+const DAY = 86400000
+const dayKey = (value: string | Date) => new Date(value).toDateString()
+const startOfDay = (value: Date) => {
+  const copy = new Date(value)
+  copy.setHours(0, 0, 0, 0)
+  return copy
+}
+
+const average = (values: number[]) =>
+  values.length ? values.reduce((a, b) => a + b, 0) / values.length : null
+
+const currentStreak = (dates: string[]) => {
+  const days = new Set(dates.map(dayKey))
+  let streak = 0
+  const cursor = startOfDay(new Date())
+  if (!days.has(cursor.toDateString())) cursor.setDate(cursor.getDate() - 1)
+  while (days.has(cursor.toDateString())) {
+    streak += 1
+    cursor.setDate(cursor.getDate() - 1)
+  }
+  return streak
+}
+
+const longestStreak = (dates: string[]) => {
+  const stamps = Array.from(new Set(dates.map(d => startOfDay(new Date(d)).getTime()))).sort((a, b) => a - b)
+  let best = 0
+  let run = 0
+  stamps.forEach((stamp, index) => {
+    if (index > 0 && Math.round((stamp - stamps[index - 1]) / DAY) === 1) run += 1
+    else run = 1
+    best = Math.max(best, run)
+  })
+  return best
+}
+
+const downloadFile = (name: string, content: string, type: string) => {
+  const blob = new Blob([content], { type })
+  const url = URL.createObjectURL(blob)
+  const link = document.createElement('a')
+  link.href = url
+  link.download = name
+  link.click()
+  URL.revokeObjectURL(url)
+}
+
+const smoothPath = (points: [number, number][]) => {
+  if (points.length < 2) return ''
+  let d = `M${points[0][0].toFixed(1)},${points[0][1].toFixed(1)}`
+  for (let i = 0; i < points.length - 1; i++) {
+    const p0 = points[i - 1] || points[i]
+    const p1 = points[i]
+    const p2 = points[i + 1]
+    const p3 = points[i + 2] || p2
+    const c1x = p1[0] + (p2[0] - p0[0]) / 6
+    const c1y = p1[1] + (p2[1] - p0[1]) / 6
+    const c2x = p2[0] - (p3[0] - p1[0]) / 6
+    const c2y = p2[1] - (p3[1] - p1[1]) / 6
+    d += ` C${c1x.toFixed(1)},${c1y.toFixed(1)} ${c2x.toFixed(1)},${c2y.toFixed(1)} ${p2[0].toFixed(1)},${p2[1].toFixed(1)}`
+  }
+  return d
+}
 
 const navItems: { label: Section; icon: typeof Home }[] = [
   { label: 'Overview', icon: Home },
@@ -76,6 +164,345 @@ const stressors = [
   'My thoughts and feelings', 'Living environment', 'Life changes'
 ]
 
+type MindSpaceSettings = {
+  theme: 'light' | 'dark' | 'system'
+  textSize: 'normal' | 'large'
+  reducedMotion: boolean
+  remindersEnabled: boolean
+  reminderTime: string
+}
+
+const defaultSettings: MindSpaceSettings = {
+  theme: 'light',
+  textSize: 'normal',
+  reducedMotion: false,
+  remindersEnabled: false,
+  reminderTime: '20:00',
+}
+
+const SETTINGS_KEY = 'mindspace-settings'
+
+const readSettings = (): MindSpaceSettings => {
+  try {
+    const saved = localStorage.getItem(SETTINGS_KEY)
+    return saved
+      ? { ...defaultSettings, ...JSON.parse(saved) }
+      : defaultSettings
+  } catch {
+    return defaultSettings
+  }
+}
+
+// Applies appearance settings to the whole page (theme, text size, motion).
+const applySettings = (settings: MindSpaceSettings) => {
+  const root = document.documentElement
+  root.style.fontSize = settings.textSize === 'large' ? '18px' : '16px'
+  root.dataset.reducedMotion = settings.reducedMotion ? 'true' : 'false'
+
+  const prefersDark = window.matchMedia('(prefers-color-scheme: dark)').matches
+  root.dataset.theme =
+    settings.theme === 'system'
+      ? (prefersDark ? 'dark' : 'light')
+      : settings.theme
+}
+
+// Restores the saved theme as soon as the app opens, on every page,
+// and follows the device setting when "Use device settings" is chosen.
+function useSavedAppearance() {
+  useEffect(() => {
+    applySettings(readSettings())
+
+    const mediaQuery = window.matchMedia('(prefers-color-scheme: dark)')
+    const onChange = () => applySettings(readSettings())
+    mediaQuery.addEventListener('change', onChange)
+    return () => mediaQuery.removeEventListener('change', onChange)
+  }, [])
+}
+
+function SettingsCentre() {
+  const [settings, setSettings] = useState<MindSpaceSettings>(readSettings)
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings))
+    } catch {
+      // settings still apply for this session if storage is unavailable
+    }
+    applySettings(settings)
+  }, [settings])
+
+  const updateSetting = <K extends keyof MindSpaceSettings,>(
+    key: K,
+    value: MindSpaceSettings[K]
+  ) => {
+    setSettings(previous => ({
+      ...previous,
+      [key]: value,
+    }))
+  }
+
+  const resetSettings = () => {
+    setSettings(defaultSettings)
+    try { localStorage.removeItem(SETTINGS_KEY) } catch { /* ignore */ }
+  }
+
+  // Colours come from theme variables, so this page works in light and dark mode.
+  const cardStyle: CSSProperties = {
+    background: 'var(--ms-card, #ffffff)',
+    border: '1px solid var(--ms-line, rgba(120,120,140,0.15))',
+    borderRadius: '18px',
+    padding: '22px',
+    marginBottom: '18px',
+    boxShadow: 'var(--ms-shadow-sm, 0 8px 24px rgba(0,0,0,0.035))',
+    color: 'var(--ms-ink, #25243a)',
+  }
+
+  const headingStyle: CSSProperties = {
+    fontSize: '17px',
+    fontWeight: 700,
+    marginBottom: '6px',
+    color: 'var(--ms-ink, #25243a)',
+  }
+
+  const descriptionStyle: CSSProperties = {
+    color: 'var(--ms-ink-soft, #77758a)',
+    fontSize: '13px',
+    lineHeight: 1.6,
+    marginBottom: '18px',
+  }
+
+  const rowStyle: CSSProperties = {
+    display: 'flex',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    gap: '16px',
+    flexWrap: 'wrap',
+    padding: '12px 0',
+    borderTop: '1px solid var(--ms-line, rgba(120,120,140,0.12))',
+  }
+
+  const fieldStyle: CSSProperties = {
+    padding: '9px 12px',
+    borderRadius: '10px',
+    border: '1px solid var(--ms-line, #ddd9eb)',
+    background: 'var(--ms-card, #ffffff)',
+    color: 'var(--ms-ink, #25243a)',
+    font: 'inherit',
+    fontSize: '14px',
+  }
+
+  return (
+    <div style={{ maxWidth: '900px', margin: '0 auto', padding: '24px 12px' }}>
+      <div style={{ marginBottom: '28px' }}>
+        <p style={{
+          color: 'var(--ms-p600, #8b79c9)',
+          fontSize: '12px',
+          fontWeight: 700,
+          letterSpacing: '2px',
+        }}>
+          PERSONALISE YOUR SPACE
+        </p>
+
+        <h1 style={{
+          fontSize: '30px',
+          fontWeight: 750,
+          color: 'var(--ms-p900, #28263d)',
+          margin: '8px 0',
+        }}>
+          Settings
+        </h1>
+
+        <p style={{ color: 'var(--ms-ink-soft, #77758a)', fontSize: '14px' }}>
+          Make MindSpace feel comfortable and work better for you.
+        </p>
+      </div>
+
+      {/* Appearance */}
+      <section style={cardStyle}>
+        <h2 style={headingStyle}>🎨 Appearance</h2>
+        <p style={descriptionStyle}>
+          Adjust how information appears on your screen.
+        </p>
+
+        <div style={rowStyle}>
+          <div>
+            <strong>Colour theme</strong>
+            <p style={{ ...descriptionStyle, margin: 0 }}>
+              Choose how MindSpace looks.
+            </p>
+          </div>
+
+          <select
+            value={settings.theme}
+            onChange={e => updateSetting(
+              'theme',
+              e.target.value as MindSpaceSettings['theme']
+            )}
+            style={fieldStyle}
+            aria-label="Colour theme"
+          >
+            <option value="light">Light</option>
+            <option value="dark">Dark</option>
+            <option value="system">Use device settings</option>
+          </select>
+        </div>
+
+        <div style={rowStyle}>
+          <div>
+            <strong>Text size</strong>
+            <p style={{ ...descriptionStyle, margin: 0 }}>
+              Choose a comfortable reading size.
+            </p>
+          </div>
+
+          <select
+            value={settings.textSize}
+            onChange={e => updateSetting(
+              'textSize',
+              e.target.value as MindSpaceSettings['textSize']
+            )}
+            style={fieldStyle}
+            aria-label="Text size"
+          >
+            <option value="normal">Normal</option>
+            <option value="large">Large</option>
+          </select>
+        </div>
+      </section>
+
+      {/* Accessibility */}
+      <section style={cardStyle}>
+        <h2 style={headingStyle}>♿ Accessibility</h2>
+        <p style={descriptionStyle}>
+          Make your experience more comfortable and accessible.
+        </p>
+
+        <div style={rowStyle}>
+          <div>
+            <strong>Reduce animations</strong>
+            <p style={{ ...descriptionStyle, margin: 0 }}>
+              Reduce motion effects throughout the experience.
+            </p>
+          </div>
+
+          <input
+            type="checkbox"
+            checked={settings.reducedMotion}
+            onChange={e => updateSetting('reducedMotion', e.target.checked)}
+            aria-label="Reduce animations"
+            style={{ width: 18, height: 18, accentColor: 'var(--ms-p600, #7953a8)' }}
+          />
+        </div>
+      </section>
+
+      {/* Reminders */}
+      <section style={cardStyle}>
+        <h2 style={headingStyle}>🔔 Reminders</h2>
+        <p style={descriptionStyle}>
+          Set your preferred time for a daily wellbeing check-in.
+        </p>
+
+        <div style={rowStyle}>
+          <div>
+            <strong>Daily check-in reminder</strong>
+            <p style={{ ...descriptionStyle, margin: 0 }}>
+              Save your preferred reminder setting.
+            </p>
+          </div>
+
+          <input
+            type="checkbox"
+            checked={settings.remindersEnabled}
+            onChange={e => updateSetting('remindersEnabled', e.target.checked)}
+            aria-label="Enable daily check-in reminder"
+            style={{ width: 18, height: 18, accentColor: 'var(--ms-p600, #7953a8)' }}
+          />
+        </div>
+
+        {settings.remindersEnabled && (
+          <div style={{ ...rowStyle, alignItems: 'center' }}>
+            <label htmlFor="reminder-time">
+              Preferred reminder time
+            </label>
+
+            <input
+              id="reminder-time"
+              type="time"
+              value={settings.reminderTime}
+              onChange={e => updateSetting('reminderTime', e.target.value)}
+              style={fieldStyle}
+            />
+          </div>
+        )}
+
+        <p style={{ fontSize: '12px', color: 'var(--ms-ink-faint, #9290a0)', marginTop: '12px' }}>
+          Reminder preferences are saved on this device. Actual notifications
+          will require a notification and scheduling feature.
+        </p>
+      </section>
+
+      {/* Sound */}
+      <section style={cardStyle}>
+        <h2 style={headingStyle}>🎵 Sound & Music</h2>
+        <p style={descriptionStyle}>
+          Manage your relaxing music and ambient sounds using the floating
+          audio player.
+        </p>
+
+        <div style={rowStyle}>
+          <span>Audio player</span>
+          <span style={{ color: 'var(--ms-p600, #7d69bd)', fontWeight: 600 }}>
+            Available on your screen
+          </span>
+        </div>
+      </section>
+
+      {/* Privacy */}
+      <section style={cardStyle}>
+        <h2 style={headingStyle}>🔒 Privacy & Data</h2>
+        <p style={descriptionStyle}>
+          Your settings are stored locally in this browser.
+          Your wellbeing entries and journal records remain separate.
+        </p>
+
+        <div style={rowStyle}>
+          <span>Settings storage</span>
+          <span style={{ color: '#369875', fontWeight: 600 }}>
+            Local device
+          </span>
+        </div>
+      </section>
+
+      {/* Reset */}
+      <section style={{
+        ...cardStyle,
+        border: '1px solid rgba(210,100,100,0.3)',
+      }}>
+        <h2 style={headingStyle}>Reset preferences</h2>
+        <p style={descriptionStyle}>
+          Restore the default settings. This will not delete your journal
+          entries or wellbeing records.
+        </p>
+
+        <button
+          onClick={resetSettings}
+          style={{
+            padding: '10px 18px',
+            borderRadius: '10px',
+            border: '1px solid rgba(210,100,100,0.4)',
+            background: 'rgba(210,100,100,0.1)',
+            color: '#c85a5a',
+            fontWeight: 600,
+            cursor: 'pointer',
+          }}
+        >
+          Reset settings
+        </button>
+      </section>
+    </div>
+  )
+}
+
 function App() {
   const [active, setActive] = useState<Section>('Overview')
   const [sidebarOpen, setSidebarOpen] = useState(false)
@@ -90,33 +517,16 @@ function App() {
     () => loadRecords<CheckinRecord>('mindspace-checkins')
   )
 
-  const [journal, setJournal] = useState('')
-  const [journalSaved, setJournalSaved] = useState(false)
+  useSavedAppearance()
 
-  const [journalEntries, setJournalEntries] = useState<JournalEntry[]>(
-    () => loadRecords<JournalEntry>('mindspace-journal')
-  )
+  const chooseSection = (section: Section) => {
+    setActive(section)
+    setSidebarOpen(false)
 
-  const [selectedStressors, setSelectedStressors] = useState<string[]>([])
-  const [progressRange, setProgressRange] = useState<7 | 30>(7)
-
- const chooseSection = (section: Section) => {
-  setActive(section)
-  setSidebarOpen(false)
-
-  window.scrollTo({
-    top: 0,
-    behavior: 'smooth'
-  })
-}
-
-
-  const toggleStressor = (item: string) => {
-    setSelectedStressors(current =>
-      current.includes(item)
-        ? current.filter(x => x !== item)
-        : [...current, item]
-    )
+    window.scrollTo({
+      top: 0,
+      behavior: 'smooth'
+    })
   }
 
   const openCheckin = () => {
@@ -144,40 +554,48 @@ function App() {
     setSavedCheckin(true)
   }
 
-  const saveJournal = () => {
-    if (!journal.trim()) return
-
-    const entry: JournalEntry = {
-      id: crypto.randomUUID(),
-      date: new Date().toISOString(),
-      text: journal.trim()
-    }
-
-    const updated = [entry, ...journalEntries]
-    setJournalEntries(updated)
-    saveRecords('mindspace-journal', updated)
-
-    setJournal('')
-    setJournalSaved(true)
-  }
-
-  const deleteJournalEntry = (id: string) => {
-    const updated = journalEntries.filter(entry => entry.id !== id)
-    setJournalEntries(updated)
-    saveRecords('mindspace-journal', updated)
-  }
-
   const renderContent = () => {
     if (active === 'Overview') return (
       <>
+        {/* ---------- Hero: what MindSpace is, in one glance ---------- */}
         <section className="welcome-panel">
           <div className="welcome-copy">
-            <div className="eyebrow light"><Sparkles size={14} /> YOUR SPACE TO RESET</div>
-            <h1>A little more understanding.<br /><em>A little more you.</em></h1>
-            <p>Your wellbeing journey starts with noticing how you feel. There is no perfect way to begin — just start where you are.</p>
-            <button className="button button-light" onClick={openCheckin}>
-              Check in with yourself <ArrowRight size={16} />
-            </button>
+            <div className="eyebrow light"><Sparkles size={14} /> YOUR PRIVATE MENTAL WELLBEING COMPANION</div>
+            <h1>Understand your mind.<br /><em>Reclaim your balance.</em></h1>
+            <p>
+              MindSpace is a calm, private place to check in with how you feel, write
+              things down, take trusted self-assessments and learn simple ways to look
+              after yourself.
+            </p>
+
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 12 }}>
+              <button className="button button-light" onClick={openCheckin}>
+                Start a 2-minute check-in <ArrowRight size={16} />
+              </button>
+              <button
+                className="button"
+                style={{
+                  background: 'rgba(255,255,255,0.16)',
+                  color: '#fff',
+                  border: '1px solid rgba(255,255,255,0.42)'
+                }}
+                onClick={() => chooseSection('Assessments')}
+              >
+                Take an assessment
+              </button>
+            </div>
+
+            <div style={{
+              display: 'flex',
+              flexWrap: 'wrap',
+              gap: '8px 20px',
+              marginTop: 22,
+              fontSize: 13,
+              fontWeight: 600,
+              opacity: 0.95
+            }}>
+              
+            </div>
           </div>
           <div className="welcome-art" aria-hidden="true">
             <div className="sun-disc" />
@@ -189,35 +607,58 @@ function App() {
           </div>
         </section>
 
+        {/* ---------- What you can do ---------- */}
         <div className="section-heading">
-          <div><div className="eyebrow">YOUR DAILY SPACE</div><h2>How are you arriving today?</h2></div>
-          <span className="date-label"><CalendarDays size={15} /> A moment for yourself</span>
+          <div>
+            <div className="eyebrow">WHAT YOU CAN DO HERE</div>
+            <h2>Everything you need to understand how you are doing</h2>
+          </div>
+          <span className="date-label"><CalendarDays size={15} /> Start anywhere, go at your own pace</span>
         </div>
 
         <section className="quick-grid">
           <button className="quick-card mood-card" onClick={openCheckin}>
             <span className="quick-icon"><Heart size={19} /></span>
             <span className="quick-title">Daily check-in</span>
-            <span className="quick-desc">Pause and notice your mood, stress and energy.</span>
-            <span className="quick-link">Take a moment <ArrowRight size={15} /></span>
+            <span className="quick-desc">Record your mood, stress and energy in about two minutes.</span>
+            <span className="quick-link">Check in now <ArrowRight size={15} /></span>
+          </button>
+          <button className="quick-card" onClick={() => chooseSection('Assessments')}>
+            <span className="quick-icon"><Activity size={19} /></span>
+            <span className="quick-title">Self-assessments</span>
+            <span className="quick-desc">Guided questionnaires for low mood (PHQ-9), anxiety (GAD-7), wellbeing (WHO-5) and stress.</span>
+            <span className="quick-link">Choose an assessment <ArrowRight size={15} /></span>
+          </button>
+          <button className="quick-card" onClick={() => chooseSection('Journal')}>
+            <span className="quick-icon"><NotebookPen size={19} /></span>
+            <span className="quick-title">Private journal</span>
+            <span className="quick-desc">Write freely with prompts and templates. Search, pin and export your entries.</span>
+            <span className="quick-link">Start writing <ArrowRight size={15} /></span>
+          </button>
+          <button className="quick-card" onClick={() => chooseSection('Progress')}>
+            <span className="quick-icon"><TrendingUp size={19} /></span>
+            <span className="quick-title">Progress and patterns</span>
+            <span className="quick-desc">See how your mood, stress and energy change over days, weeks and months.</span>
+            <span className="quick-link">View your progress <ArrowRight size={15} /></span>
+          </button>
+          <button className="quick-card" onClick={() => chooseSection('Self-Care')}>
+            <span className="quick-icon"><Leaf size={19} /></span>
+            <span className="quick-title">Self-care tools</span>
+            <span className="quick-desc">Guided breathing, 5-4-3-2-1 grounding, mindfulness and sleep routines.</span>
+            <span className="quick-link">Try an exercise <ArrowRight size={15} /></span>
           </button>
           <button className="quick-card discover-card" onClick={() => chooseSection('Discover')}>
             <span className="quick-icon"><Compass size={19} /></span>
-            <span className="quick-title">Explore what's on your mind</span>
-            <span className="quick-desc">Understand the situations and experiences affecting you.</span>
-            <span className="quick-link">Start discovering <ArrowRight size={15} /></span>
-          </button>
-          <button className="quick-card learn-card" onClick={() => chooseSection('Psychology in Real Life')}>
-            <span className="quick-icon"><Brain size={19} /></span>
-            <span className="quick-title">Psychology, made real</span>
-            <span className="quick-desc">Connect psychological ideas to everyday experiences.</span>
-            <span className="quick-link">Explore psychology <ArrowRight size={15} /></span>
+            <span className="quick-title">Discover and learn</span>
+            <span className="quick-desc">Curated guides, myths vs facts, and psychology made relatable.</span>
+            <span className="quick-link">Start exploring <ArrowRight size={15} /></span>
           </button>
         </section>
 
+        {/* ---------- How it works ---------- */}
         <div className="section-heading pillars-heading">
-          <div><div className="eyebrow">THE MINDSPACE APPROACH</div><h2>Five ways to understand yourself</h2></div>
-          <button className="text-button" onClick={() => chooseSection('Learn')}>Explore MindSpace <ArrowRight size={15} /></button>
+          <div><div className="eyebrow">HOW MINDSPACE WORKS</div><h2>Five steps from noticing to growing</h2></div>
+          <button className="text-button" onClick={() => chooseSection('Psychology in Real Life')}>Explore the ideas behind it <ArrowRight size={15} /></button>
         </div>
 
         <section className="pillars-grid">
@@ -234,10 +675,39 @@ function App() {
           })}
         </section>
 
+        {/* ---------- About ---------- */}
+        <div className="section-heading">
+          <div><div className="eyebrow">ABOUT MINDSPACE</div><h2>Built to be simple, private and honest</h2></div>
+        </div>
+
+        <section className="feature-grid">
+          <div className="feature-card">
+            <div className="feature-icon"><ShieldCheck size={20} /></div>
+            <h3>Your space, your privacy</h3>
+            <p> Create an account to access your personal wellness space. Your check-ins, journal entries, and assessment results are securely saved to your account, allowing you to access your progress whenever you sign in. You remain in control of your personal information and can manage your data at any time.</p>
+          </div>
+          <div className="feature-card">
+            <div className="feature-icon"><Activity size={20} /></div>
+            <h3>Built on recognised tools</h3>
+            <p>The assessments use widely used screening questionnaires (PHQ-9, GAD-7 and WHO-5) so you can reflect with tools that professionals also use.</p>
+          </div>
+          <div className="feature-card">
+            <div className="feature-icon"><Heart size={20} /></div>
+            <h3>Made for everyday life</h3>
+            <p>For students, professionals, parents and anyone who wants to notice patterns in how they feel, build healthy habits and understand themselves better.</p>
+          </div>
+          <div className="feature-card">
+            <div className="feature-icon"><CircleHelp size={20} /></div>
+            <h3>Not a replacement for care</h3>
+            <p>MindSpace is educational. It cannot diagnose or treat any condition. If you are struggling, the Get Support page shows where to find help.</p>
+            <button className="text-button" onClick={() => chooseSection('Get Support')}>Find support <ArrowRight size={15} /></button>
+          </div>
+        </section>
+
         <section className="bottom-banner">
           <div className="banner-icon"><Leaf size={22} /></div>
-          <div><h3>You don't have to figure everything out today.</h3><p>Small moments of awareness can be meaningful beginnings.</p></div>
-          <button className="button button-outline" onClick={() => chooseSection('Self-Care')}>Find a small step <ArrowRight size={15} /></button>
+          <div><h3>You don't have to figure everything out today.</h3><p>Small moments of awareness can be meaningful beginnings. Start with one check-in.</p></div>
+          <button className="button button-outline" onClick={openCheckin}>Begin your first check-in <ArrowRight size={15} /></button>
         </section>
       </>
     )
@@ -289,503 +759,17 @@ function App() {
       </div>
     )
 
-   if (active === 'Self-Care') return <SelfCareCentre />
+    if (active === 'Self-Care') return <SelfCareCentre />
 
-    if (active === 'Journal') return (
-      <div className="page-panel">
-        <div className="eyebrow">REFLECTION</div>
-        <h1>Your private journal</h1>
-        <p className="page-intro">A quiet place to put your thoughts into words. Write as much or as little as you like.</p>
+    if (active === 'Journal') return <JournalCentre />
 
-        <div className="journal-card">
-          <label htmlFor="journal">What has been occupying your mind today?</label>
-          <textarea
-            id="journal"
-            value={journal}
-            onChange={e => { setJournal(e.target.value); setJournalSaved(false) }}
-            placeholder="Start wherever you are..."
-            rows={8}
-          />
-          <div className="journal-footer">
-            <span>Saved privately in this browser.</span>
-            <button className="button button-primary" disabled={!journal.trim()} onClick={saveJournal}>
-              Save reflection <Check size={15} />
-            </button>
-          </div>
-          {journalSaved && <p className="success-note">Your reflection has been saved.</p>}
-        </div>
-
-        <div className="section-heading">
-          <div><div className="eyebrow">YOUR WRITING</div><h2>Previous reflections</h2></div>
-        </div>
-
-        {journalEntries.length === 0 ? (
-          <p className="page-intro">Your saved reflections will appear here.</p>
-        ) : journalEntries.map(entry => (
-          <div className="feature-card" key={entry.id} style={{ marginBottom: 14 }}>
-            <small>{formatDate(entry.date)}</small>
-            <p style={{ whiteSpace: 'pre-wrap', marginTop: 12 }}>{entry.text}</p>
-            <button className="text-button" onClick={() => deleteJournalEntry(entry.id)}>Delete reflection</button>
-          </div>
-        ))}
-      </div>
+    if (active === 'Progress') return (
+      <ProgressCentre
+        checkins={checkins}
+        onCheckin={openCheckin}
+        onNavigate={chooseSection}
+      />
     )
-
-    if (active === 'Progress') {
-      const cutoff = new Date()
-      cutoff.setDate(cutoff.getDate() - progressRange)
-
-      const filtered = checkins.filter(
-        record => new Date(record.date) >= cutoff
-      )
-
-      const chronological = [...filtered].reverse()
-
-      const average = (values: number[]) =>
-        values.length
-          ? (values.reduce((a, b) => a + b, 0) / values.length).toFixed(1)
-          : '—'
-
-      const moods = [
-        { name: 'Good', emoji: '😊' },
-        { name: 'Okay', emoji: '🙂' },
-        { name: 'Neutral', emoji: '😐' },
-        { name: 'Low', emoji: '😟' },
-        { name: 'Difficult', emoji: '😣' }
-      ]
-
-      const moodCounts = moods.map(m => ({
-        ...m,
-        count: filtered.filter(r => r.mood === m.name).length
-      }))
-
-      const maxMood = Math.max(1, ...moodCounts.map(m => m.count))
-
-      const stressAverage = average(filtered.map(r => r.stress))
-      const energyAverage = average(filtered.map(r => r.energy))
-
-      // PERSONALised INSIGHT CALCULATIONS
-
-      const recentRecords = filtered.slice(0, 3)
-      const previousRecords = filtered.slice(3, 6)
-
-      const numericAverage = (values: number[]) =>
-        values.length
-          ? values.reduce((a, b) => a + b, 0) / values.length
-          : 0
-
-      const recentStress = numericAverage(recentRecords.map(r => r.stress))
-      const previousStress = numericAverage(previousRecords.map(r => r.stress))
-
-      const recentEnergy = numericAverage(recentRecords.map(r => r.energy))
-      const previousEnergy = numericAverage(previousRecords.map(r => r.energy))
-
-      const moodScores: Record<string, number> = {
-        Good: 5,
-        Okay: 4,
-        Neutral: 3,
-        Low: 2,
-        Difficult: 1
-      }
-
-      const recentMood = numericAverage(
-        recentRecords.map(r => moodScores[r.mood] ?? 3)
-      )
-
-      const previousMood = numericAverage(
-        previousRecords.map(r => moodScores[r.mood] ?? 3)
-      )
-
-      const insights: { title: string; message: string; icon: string }[] = []
-
-      if (filtered.length >= 4) {
-        if (recentStress <= previousStress - 0.5) {
-          insights.push({
-            title: 'Stress appears to be easing',
-            message: 'Your three most recent check-ins show lower reported stress than the preceding check-ins. Consider which habits or circumstances may be helping.',
-            icon: '🌿'
-          })
-        } else if (recentStress >= previousStress + 0.5) {
-          insights.push({
-            title: 'Your stress has been higher recently',
-            message: 'Your recent check-ins show higher reported stress. Consider taking a manageable break, identifying current pressures and speaking with someone you trust.',
-            icon: '💜'
-          })
-        }
-
-        if (recentEnergy >= previousEnergy + 0.5) {
-          insights.push({
-            title: 'Your energy is improving',
-            message: 'Your recent check-ins show higher energy levels. Notice whether rest, routines or daily activities might be supporting you.',
-            icon: '☀️'
-          })
-        } else if (recentEnergy <= previousEnergy - 0.5) {
-          insights.push({
-            title: 'Your energy has been lower recently',
-            message: 'Consider making room for rest, regular meals, hydration and manageable activities. If low energy persists or concerns you, consider professional advice.',
-            icon: '🌙'
-          })
-        }
-
-        if (recentMood >= previousMood + 0.5) {
-          insights.push({
-            title: 'Your recorded mood has improved',
-            message: 'Your recent mood ratings are more positive than your earlier ratings. Reflect on what may have contributed to this change.',
-            icon: '🌸'
-          })
-        } else if (recentMood <= previousMood - 0.5) {
-          insights.push({
-            title: 'Your recorded mood has been lower',
-            message: 'Your recent mood ratings are less positive than your earlier ratings. Give yourself space to reflect and consider reaching out for support.',
-            icon: '💗'
-          })
-        }
-      }
-
-      if (insights.length === 0) {
-        insights.push({
-          title: filtered.length >= 4
-            ? 'Your recent patterns look relatively steady'
-            : 'Your personal insights are developing',
-          message: filtered.length >= 4
-            ? 'Your recent check-ins do not show a marked change in mood, stress or energy compared with the previous records. Keep checking in to understand your experiences over time.'
-            : 'Record at least four check-ins to begin comparing your recent experiences with earlier ones. Every check-in helps build a clearer picture.',
-          icon: '✨'
-        })
-      }
-
-      const recommendations: { title: string; text: string; icon: string }[] = []
-
-      if (Number(stressAverage) >= 4) {
-        recommendations.push({
-          title: 'Make space to decompress',
-          text: 'Try five minutes of slow breathing, a quiet walk or a short break away from demanding tasks.',
-          icon: '🌿'
-        })
-      }
-
-      if (energyAverage !== '—' && Number(energyAverage) <= 2) {
-        recommendations.push({
-          title: 'Give yourself permission to rest',
-          text: 'Consider a manageable routine, enough rest, hydration and regular meals. Avoid putting unnecessary pressure on yourself.',
-          icon: '🌙'
-        })
-      }
-
-      if (filtered.some(r => r.mood === 'Low' || r.mood === 'Difficult')) {
-        recommendations.push({
-          title: 'Make room for your feelings',
-          text: 'Try writing down what has been on your mind or talking with someone you trust. You do not have to work through everything alone.',
-          icon: '💗'
-        })
-      }
-
-      if (recommendations.length === 0) {
-        recommendations.push({
-          title: 'Keep building positive habits',
-          text: 'Continue checking in, making time for activities you enjoy and maintaining routines that support your wellbeing.',
-          icon: '☀️'
-        })
-      }
-
-      const activityByDay = Array.from({ length: 7 }, (_, index) => {
-        const day = new Date()
-        day.setHours(0, 0, 0, 0)
-        day.setDate(day.getDate() - (6 - index))
-
-        const count = checkins.filter(r => {
-          const recordDay = new Date(r.date)
-          return recordDay.toDateString() === day.toDateString()
-        }).length
-
-        return {
-          label: day.toLocaleDateString(undefined, { weekday: 'short' }),
-          count
-        }
-      })
-
-      const maxActivity = Math.max(1, ...activityByDay.map(d => d.count))
-
-      return (
-        <div className="page-panel">
-          <div className="eyebrow">GROWTH & REFLECTION</div>
-          <h1>Your wellbeing journey</h1>
-          <p className="page-intro">
-            Your personal dashboard helps you notice patterns in your recorded
-            experiences. These numbers are reflections, not a diagnosis.
-          </p>
-
-          <div style={{
-            display: 'flex',
-            justifyContent: 'space-between',
-            alignItems: 'center',
-            flexWrap: 'wrap',
-            gap: 12,
-            margin: '24px 0'
-          }}>
-            <h2 style={{ margin: 0 }}>Your overview</h2>
-            <div style={{ display: 'flex', gap: 8 }}>
-              {[7, 30].map(days => (
-                <button
-                  key={days}
-                  onClick={() => setProgressRange(days as 7 | 30)}
-                  className={`button ${progressRange === days ? 'button-primary' : 'button-outline'}`}
-                >
-                  {days} days
-                </button>
-              ))}
-            </div>
-          </div>
-
-          <div className="feature-grid">
-            <div className="feature-card">
-              <div className="feature-icon"><CalendarDays size={20} /></div>
-              <h3>Check-ins</h3>
-              <h2>{filtered.length}</h2>
-              <p>In the selected period</p>
-            </div>
-
-            <div className="feature-card">
-              <div className="feature-icon"><Activity size={20} /></div>
-              <h3>Average stress</h3>
-              <h2>{stressAverage}{stressAverage !== '—' ? '/5' : ''}</h2>
-              <p>Lower values indicate lower reported stress</p>
-            </div>
-
-            <div className="feature-card">
-              <div className="feature-icon"><Zap size={20} /></div>
-              <h3>Average energy</h3>
-              <h2>{energyAverage}{energyAverage !== '—' ? '/5' : ''}</h2>
-              <p>Your reported energy level</p>
-            </div>
-          </div>
-
-          {filtered.length > 0 && (
-            <>
-              <div className="section-heading" style={{ marginTop: 32 }}>
-                <div>
-                  <div className="eyebrow">YOUR PERSONAL REFLECTION</div>
-                  <h2>Insights from your check-ins</h2>
-                </div>
-                <Sparkles size={22} />
-              </div>
-
-              <div className="feature-grid">
-                {insights.map((insight, index) => (
-                  <div className="feature-card" key={index}>
-                    <div style={{ fontSize: 27, marginBottom: 12 }}>
-                      {insight.icon}
-                    </div>
-                    <h3>{insight.title}</h3>
-                    <p>{insight.message}</p>
-                  </div>
-                ))}
-              </div>
-
-              <div className="section-heading" style={{ marginTop: 32 }}>
-                <div>
-                  <div className="eyebrow">SMALL STEPS MATTER</div>
-                  <h2>Suggestions for you</h2>
-                </div>
-                <Heart size={22} />
-              </div>
-
-              <div className="feature-grid">
-                {recommendations.map((item, index) => (
-                  <div className="feature-card" key={index}>
-                    <div style={{ fontSize: 27, marginBottom: 12 }}>
-                      {item.icon}
-                    </div>
-                    <h3>{item.title}</h3>
-                    <p>{item.text}</p>
-                    <button
-                      className="text-button"
-                      onClick={() => chooseSection('Self-Care')}
-                    >
-                      Explore self-care <ArrowRight size={15} />
-                    </button>
-                  </div>
-                ))}
-              </div>
-            </>
-          )}
-
-          {filtered.length === 0 ? (
-            <div className="coming-card" style={{ marginTop: 24 }}>
-              <div className="coming-icon"><Heart size={25} /></div>
-              <h3>No check-ins in this period yet</h3>
-              <p>Complete a mood check-in to start building your wellbeing dashboard.</p>
-              <button className="button button-primary" onClick={openCheckin}>
-                Start a check-in
-              </button>
-            </div>
-          ) : (
-            <>
-              <div className="section-heading" style={{ marginTop: 32 }}>
-                <div>
-                  <div className="eyebrow">EMOTIONAL AWARENESS</div>
-                  <h2>Your mood distribution</h2>
-                </div>
-              </div>
-
-              <div className="feature-card">
-                {moodCounts.map(item => (
-                  <div key={item.name} style={{ marginBottom: 18 }}>
-                    <div style={{
-                      display: 'flex',
-                      justifyContent: 'space-between',
-                      marginBottom: 7
-                    }}>
-                      <span>{item.emoji} {item.name}</span>
-                      <strong>{item.count}</strong>
-                    </div>
-                    <div style={{
-                      height: 10,
-                      background: '#eee7f5',
-                      borderRadius: 20,
-                      overflow: 'hidden'
-                    }}>
-                      <div style={{
-                        width: `${item.count / maxMood * 100}%`,
-                        height: '100%',
-                        background: 'linear-gradient(90deg, #9874c3, #68449a)',
-                        borderRadius: 20,
-                        transition: 'width 0.4s ease'
-                      }} />
-                    </div>
-                  </div>
-                ))}
-                <small>Number of times each mood was recorded.</small>
-              </div>
-
-              <div className="section-heading" style={{ marginTop: 32 }}>
-                <div>
-                  <div className="eyebrow">DAILY ACTIVITY</div>
-                  <h2>Your check-in activity</h2>
-                </div>
-              </div>
-
-              <div className="feature-card">
-                <div style={{
-                  display: 'flex',
-                  alignItems: 'end',
-                  justifyContent: 'space-around',
-                  gap: 12,
-                  height: 160,
-                  paddingTop: 15
-                }}>
-                  {activityByDay.map(day => (
-                    <div key={day.label} style={{
-                      flex: 1,
-                      display: 'flex',
-                      flexDirection: 'column',
-                      alignItems: 'center',
-                      justifyContent: 'end',
-                      height: '100%',
-                      gap: 8
-                    }}>
-                      <strong style={{ fontSize: 12 }}>{day.count}</strong>
-                      <div style={{
-                        width: '100%',
-                        maxWidth: 36,
-                        height: `${Math.max(5, day.count / maxActivity * 100)}%`,
-                        background: 'linear-gradient(180deg, #b69bd6, #7953a8)',
-                        borderRadius: '7px 7px 2px 2px',
-                        transition: 'height 0.4s ease'
-                      }} />
-                      <small>{day.label}</small>
-                    </div>
-                  ))}
-                </div>
-                <p style={{ marginTop: 15 }}>
-                  Your daily check-ins over the last seven days.
-                </p>
-              </div>
-
-              <div className="section-heading" style={{ marginTop: 32 }}>
-                <div>
-                  <div className="eyebrow">YOUR WELLBEING PATTERNS</div>
-                  <h2>Stress and energy history</h2>
-                </div>
-              </div>
-
-              <div className="feature-card">
-                {chronological.slice(-10).map(record => (
-                  <div key={record.id} style={{
-                    padding: '15px 0',
-                    borderBottom: '1px solid #eee'
-                  }}>
-                    <div style={{
-                      display: 'flex',
-                      justifyContent: 'space-between',
-                      flexWrap: 'wrap',
-                      gap: 8
-                    }}>
-                      <strong>{record.mood}</strong>
-                      <small>{new Date(record.date).toLocaleDateString()}</small>
-                    </div>
-
-                    <div style={{
-                      display: 'flex',
-                      gap: 8,
-                      alignItems: 'center',
-                      marginTop: 12
-                    }}>
-                      <small style={{ width: 55 }}>Stress</small>
-                      <div style={{
-                        flex: 1,
-                        height: 9,
-                        background: '#eee7f5',
-                        borderRadius: 20,
-                        overflow: 'hidden'
-                      }}>
-                        <div style={{
-                          width: `${record.stress * 20}%`,
-                          height: '100%',
-                          background: '#9874c3',
-                          borderRadius: 20
-                        }} />
-                      </div>
-                      <strong>{record.stress}/5</strong>
-                    </div>
-
-                    <div style={{
-                      display: 'flex',
-                      gap: 8,
-                      alignItems: 'center',
-                      marginTop: 9
-                    }}>
-                      <small style={{ width: 55 }}>Energy</small>
-                      <div style={{
-                        flex: 1,
-                        height: 9,
-                        background: '#eee7f5',
-                        borderRadius: 20,
-                        overflow: 'hidden'
-                      }}>
-                        <div style={{
-                          width: `${record.energy * 20}%`,
-                          height: '100%',
-                          background: '#7953a8',
-                          borderRadius: 20
-                        }} />
-                      </div>
-                      <strong>{record.energy}/5</strong>
-                    </div>
-                  </div>
-                ))}
-              </div>
-            </>
-          )}
-
-          <p className="disclaimer" style={{ marginTop: 24 }}>
-            These summaries describe only the check-ins you have recorded.
-            They do not establish causes, predict mental health conditions
-            or replace professional assessment.
-          </p>
-        </div>
-      )
-    }
 
     if (active === 'Assessments') return <AssessmentCentre />
 
@@ -813,9 +797,10 @@ function App() {
       </div>
     )
 
-    return <ComingSoon title={active} eyebrow="MINDSPACE" description="This part of your MindSpace experience is being prepared." />
-  }
+    if (active === 'Settings') return <SettingsCentre />
 
+return <ComingSoon title={active} eyebrow="MINDSPACE" description="This part of your MindSpace experience is being prepared." />
+  }
   return (
     <div className="app-shell">
       <aside className={`sidebar ${sidebarOpen ? 'sidebar-open' : ''}`}>
@@ -849,9 +834,13 @@ function App() {
             <ShieldCheck size={17} />
             <div><strong>Your space, your pace.</strong><span>Your reflections are personal.</span></div>
           </div>
-          <button className="nav-item settings-item" onClick={() => chooseSection('Overview')}>
-            <Settings size={18} /><span>Settings</span>
-          </button>
+          <button
+  className={`nav-item settings-item ${active === 'Settings' ? 'active' : ''}`}
+  onClick={() => chooseSection('Settings')}
+>
+  <Settings size={18} />
+  <span>Settings</span>
+</button>
           <div className="profile-mini">
             <div className="avatar">M</div>
             <div><strong>My MindSpace</strong><span>Personal space</span></div>
@@ -878,18 +867,18 @@ function App() {
         </header>
 
         <div className="content-wrap">
-  <AmbientBackground section={active} />
+          <AmbientBackground />
 
-  {renderContent()}
+          {renderContent()}
 
-  <footer className="footer">
-    <span>MindSpace</span>
-    <span>Understand your mind. Reclaim your balance.</span>
-    <span>Educational support · Not a substitute for professional care</span>
-  </footer>
-</div>
+          <footer className="footer">
+            <span>MindSpace</span>
+            <span>Understand your mind. Reclaim your balance.</span>
+            <span>Educational support · Not a substitute for professional care</span>
+          </footer>
+        </div>
       </main>
-
+  <AudioPlayer />
       {showCheckin && (
         <div
           className="modal-backdrop"
@@ -922,19 +911,13 @@ function App() {
                 <div className="form-group">
                   <label>What best describes your mood right now?</label>
                   <div className="mood-options">
-                    {[
-                      { e: '😊', t: 'Good' },
-                      { e: '🙂', t: 'Okay' },
-                      { e: '😐', t: 'Neutral' },
-                      { e: '😟', t: 'Low' },
-                      { e: '😣', t: 'Difficult' }
-                    ].map(m => (
+                    {MOODS.map(m => (
                       <button
-                        key={m.t}
-                        className={`mood-option ${mood === m.t ? 'chosen' : ''}`}
-                        onClick={() => setMood(m.t)}
+                        key={m.name}
+                        className={`mood-option ${mood === m.name ? 'chosen' : ''}`}
+                        onClick={() => setMood(m.name)}
                       >
-                        <span>{m.e}</span><small>{m.t}</small>
+                        <span>{m.emoji}</span><small>{m.name}</small>
                       </button>
                     ))}
                   </div>
@@ -957,7 +940,1328 @@ function App() {
   )
 }
 
+/* =====================================================================
+   JOURNAL
+===================================================================== */
 
+const JOURNAL_KEY = 'mindspace-journal'
+const JOURNAL_DRAFT_KEY = 'mindspace-journal-draft'
+
+type JournalDraft = { text: string; title: string; mood: string; tags: string[] }
+
+const readDraft = (): JournalDraft => {
+  try {
+    const saved = localStorage.getItem(JOURNAL_DRAFT_KEY)
+    if (saved) {
+      const parsed = JSON.parse(saved)
+      return {
+        text: typeof parsed.text === 'string' ? parsed.text : '',
+        title: typeof parsed.title === 'string' ? parsed.title : '',
+        mood: typeof parsed.mood === 'string' ? parsed.mood : '',
+        tags: Array.isArray(parsed.tags) ? parsed.tags : []
+      }
+    }
+  } catch {
+    // ignore unreadable drafts
+  }
+  return { text: '', title: '', mood: '', tags: [] }
+}
+
+const journalPrompts = [
+  'What is one thing that has been taking up space in your mind today?',
+  'What is something small that went better than you expected?',
+  'If a friend felt the way you do right now, what would you say to them?',
+  'What do you need more of this week, and what do you need less of?',
+  'Describe a moment today when you felt even slightly at ease.',
+  'What are you carrying that you could put down, even for an hour?',
+  'Which feeling have you been avoiding, and what might it be telling you?',
+  'What is one boundary that would make tomorrow feel lighter?',
+  'Who or what made you feel supported recently?',
+  'What would a kinder version of your inner voice say right now?',
+  'What are you looking forward to, however small?',
+  'What did your body need today, and did you listen?'
+]
+
+const journalTemplates: { id: string; label: string; icon: LucideIcon; starter: string }[] = [
+  { id: 'free', label: 'Free write', icon: Pencil, starter: '' },
+  { id: 'gratitude', label: 'Gratitude', icon: Heart, starter: 'Three things I appreciate today:\n1. \n2. \n3. ' },
+  { id: 'dump', label: 'Brain dump', icon: Brain, starter: 'Everything on my mind right now:\n\n' },
+  { id: 'thought', label: 'Thought check', icon: Compass, starter: 'The situation:\n\nWhat I am thinking:\n\nHow strongly I feel it (0–10):\n\nA more balanced way to see it:\n' },
+  { id: 'wins', label: 'Small wins', icon: Sparkles, starter: 'Something that went okay today:\n\nSomething I handled well:\n\nOne gentle intention for tomorrow:\n' }
+]
+
+const wordCount = (value: string) => (value.trim() ? value.trim().split(/\s+/).length : 0)
+
+const greeting = () => {
+  const hour = new Date().getHours()
+  if (hour < 12) return 'Good morning'
+  if (hour < 18) return 'Good afternoon'
+  return 'Good evening'
+}
+
+function JournalCentre() {
+  const [entries, setEntries] = useState<JournalEntry[]>(() => loadRecords<JournalEntry>(JOURNAL_KEY))
+  const [draft] = useState<JournalDraft>(readDraft)
+
+  const [title, setTitle] = useState(draft.title)
+  const [text, setText] = useState(draft.text)
+  const [mood, setMood] = useState(draft.mood)
+  const [tags, setTags] = useState<string[]>(draft.tags)
+  const [template, setTemplate] = useState('free')
+  const [promptIndex, setPromptIndex] = useState(() => new Date().getDate() % journalPrompts.length)
+
+  const [editingId, setEditingId] = useState<string | null>(null)
+  const [focus, setFocus] = useState(false)
+  const [justSaved, setJustSaved] = useState(false)
+
+  const [query, setQuery] = useState('')
+  const [filter, setFilter] = useState<'all' | 'pinned'>('all')
+  const [moodFilter, setMoodFilter] = useState('')
+  const [tagFilter, setTagFilter] = useState('')
+  const [sort, setSort] = useState<'newest' | 'oldest'>('newest')
+  const [expanded, setExpanded] = useState<string[]>([])
+  const [pendingDelete, setPendingDelete] = useState<string | null>(null)
+
+  const composerRef = useRef<HTMLElement>(null)
+  const textRef = useRef<HTMLTextAreaElement>(null)
+  const focusTextRef = useRef<HTMLTextAreaElement>(null)
+  const savedTimer = useRef<number | undefined>(undefined)
+
+  const persist = (list: JournalEntry[]) => {
+    setEntries(list)
+    saveRecords(JOURNAL_KEY, list)
+  }
+
+  // Autosave the draft so nothing is lost if the page closes
+  useEffect(() => {
+    if (editingId) return
+    try {
+      if (!text.trim() && !title.trim() && !mood && tags.length === 0) {
+        localStorage.removeItem(JOURNAL_DRAFT_KEY)
+      } else {
+        localStorage.setItem(JOURNAL_DRAFT_KEY, JSON.stringify({ text, title, mood, tags }))
+      }
+    } catch {
+      // the journal still works without storage
+    }
+  }, [text, title, mood, tags, editingId])
+
+  useEffect(() => () => window.clearTimeout(savedTimer.current), [])
+
+  const resetComposer = () => {
+    setTitle('')
+    setText('')
+    setMood('')
+    setTags([])
+    setEditingId(null)
+    setFocus(false)
+    setTemplate('free')
+    try { localStorage.removeItem(JOURNAL_DRAFT_KEY) } catch { /* ignore */ }
+  }
+
+  const canSave = text.trim().length > 0
+
+  const save = () => {
+    if (!canSave) return
+    const clean = {
+      title: title.trim() || undefined,
+      text: text.trim(),
+      mood: mood || undefined,
+      tags: tags.length ? tags : undefined
+    }
+
+    if (editingId) {
+      persist(entries.map(entry =>
+        entry.id === editingId
+          ? { ...entry, ...clean, edited: new Date().toISOString() }
+          : entry
+      ))
+    } else {
+      persist([{ id: crypto.randomUUID(), date: new Date().toISOString(), ...clean }, ...entries])
+    }
+
+    resetComposer()
+    setJustSaved(true)
+    window.clearTimeout(savedTimer.current)
+    savedTimer.current = window.setTimeout(() => setJustSaved(false), 3200)
+  }
+
+  // Cmd/Ctrl + Enter saves, Escape leaves focus mode
+  const saveRef = useRef(save)
+  saveRef.current = save
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      if ((event.metaKey || event.ctrlKey) && event.key === 'Enter') {
+        event.preventDefault()
+        saveRef.current()
+      } else if (event.key === 'Escape') {
+        setFocus(false)
+      }
+    }
+    document.addEventListener('keydown', onKey)
+    return () => document.removeEventListener('keydown', onKey)
+  }, [])
+
+  // Lock page scrolling and focus the writing area in focus mode
+  useEffect(() => {
+    if (!focus) return
+    const previous = document.body.style.overflow
+    document.body.style.overflow = 'hidden'
+    focusTextRef.current?.focus()
+    return () => { document.body.style.overflow = previous }
+  }, [focus])
+
+  const applyTemplate = (id: string) => {
+    setTemplate(id)
+    const found = journalTemplates.find(item => item.id === id)
+    if (!found || !found.starter) return
+    setText(current => (current.trim() ? `${current.trimEnd()}\n\n${found.starter}` : found.starter))
+    textRef.current?.focus()
+  }
+
+  const usePrompt = () => {
+    setText(current => `${current.trim() ? `${current.trimEnd()}\n\n` : ''}${journalPrompts[promptIndex]}\n`)
+    textRef.current?.focus()
+  }
+
+  const toggleTag = (item: string) =>
+    setTags(current => current.includes(item) ? current.filter(tag => tag !== item) : [...current, item])
+
+  const startEdit = (entry: JournalEntry) => {
+    setEditingId(entry.id)
+    setTitle(entry.title ?? '')
+    setText(entry.text)
+    setMood(entry.mood ?? '')
+    setTags(entry.tags ?? [])
+    composerRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+    window.setTimeout(() => textRef.current?.focus({ preventScroll: true }), 350)
+  }
+
+  const togglePin = (id: string) =>
+    persist(entries.map(entry => entry.id === id ? { ...entry, pinned: !entry.pinned } : entry))
+
+  const removeEntry = (id: string) => {
+    persist(entries.filter(entry => entry.id !== id))
+    setPendingDelete(null)
+    if (editingId === id) resetComposer()
+  }
+
+  const toggleExpanded = (id: string) =>
+    setExpanded(current => current.includes(id) ? current.filter(item => item !== id) : [...current, id])
+
+  const exportText = () => {
+    const body = [...entries]
+      .sort((a, b) => new Date(a.date).getTime() - new Date(b.date).getTime())
+      .map(entry =>
+        `${formatDate(entry.date)}${entry.title ? ` — ${entry.title}` : ''}\n` +
+        `${entry.mood ? `Mood: ${entry.mood}\n` : ''}` +
+        `${entry.tags?.length ? `Topics: ${entry.tags.join(', ')}\n` : ''}\n` +
+        `${entry.text}\n\n----------------------------------------\n`
+      )
+      .join('\n')
+    downloadFile('mindspace-journal.txt', body, 'text/plain')
+  }
+
+  const exportJson = () =>
+    downloadFile('mindspace-journal.json', JSON.stringify(entries, null, 2), 'application/json')
+
+  /* ---------- Derived data ---------- */
+
+  const stats = useMemo(() => {
+    const dates = entries.map(entry => entry.date)
+    const weekAgo = Date.now() - 7 * DAY
+    return {
+      total: entries.length,
+      words: entries.reduce((sum, entry) => sum + wordCount(entry.text), 0),
+      week: entries.filter(entry => new Date(entry.date).getTime() >= weekAgo).length,
+      streak: currentStreak(dates),
+      best: longestStreak(dates)
+    }
+  }, [entries])
+
+  const rhythm = useMemo(() => {
+    const counts = new Map<string, number>()
+    entries.forEach(entry => counts.set(dayKey(entry.date), (counts.get(dayKey(entry.date)) ?? 0) + 1))
+    const today = startOfDay(new Date())
+    return Array.from({ length: 28 }, (_, index) => {
+      const day = new Date(today)
+      day.setDate(today.getDate() - (27 - index))
+      const count = counts.get(day.toDateString()) ?? 0
+      return {
+        key: day.toDateString(),
+        count,
+        label: day.toLocaleDateString(undefined, { day: 'numeric', month: 'short' })
+      }
+    })
+  }, [entries])
+
+  const allTags = useMemo(() => {
+    const set = new Set<string>()
+    entries.forEach(entry => (entry.tags ?? []).forEach(tag => set.add(tag)))
+    return Array.from(set).sort()
+  }, [entries])
+
+  const visible = useMemo(() => {
+    const q = query.trim().toLowerCase()
+    return entries
+      .filter(entry => {
+        if (filter === 'pinned' && !entry.pinned) return false
+        if (moodFilter && entry.mood !== moodFilter) return false
+        if (tagFilter && !(entry.tags ?? []).includes(tagFilter)) return false
+        if (q && !`${entry.title ?? ''} ${entry.text} ${(entry.tags ?? []).join(' ')}`.toLowerCase().includes(q)) return false
+        return true
+      })
+      .sort((a, b) => {
+        const diff = new Date(a.date).getTime() - new Date(b.date).getTime()
+        return sort === 'newest' ? -diff : diff
+      })
+  }, [entries, query, filter, moodFilter, tagFilter, sort])
+
+  const groups = useMemo(() => {
+    const result: { label: string; items: JournalEntry[] }[] = []
+    const pinned = visible.filter(entry => entry.pinned)
+    if (pinned.length) result.push({ label: 'Pinned', items: pinned })
+    visible.filter(entry => !entry.pinned).forEach(entry => {
+      const label = new Date(entry.date).toLocaleDateString(undefined, { month: 'long', year: 'numeric' })
+      const last = result[result.length - 1]
+      if (last && last.label === label) last.items.push(entry)
+      else result.push({ label, items: [entry] })
+    })
+    return result
+  }, [visible])
+
+  const words = wordCount(text)
+  const readMinutes = Math.max(1, Math.ceil(words / 200))
+  const hasFilters = Boolean(query || moodFilter || tagFilter || filter !== 'all')
+
+  return (
+    <div className="page-panel jr">
+      <div className="eyebrow">REFLECTION</div>
+      <h1>Your private journal</h1>
+      <p className="page-intro">
+        {greeting()}. A quiet place to put your thoughts into words. Write as much or as little
+        as you like — it stays in this browser.
+      </p>
+
+      {/* ---------- Stats ---------- */}
+      <div className="jr-stats">
+        <div className="jr-stat">
+          <span className="jr-stat-icon"><NotebookPen size={18} /></span>
+          <strong>{stats.total}</strong>
+          <small>Reflections</small>
+        </div>
+        <div className="jr-stat">
+          <span className="jr-stat-icon"><Pencil size={18} /></span>
+          <strong>{stats.words.toLocaleString()}</strong>
+          <small>Words written</small>
+        </div>
+        <div className="jr-stat">
+          <span className="jr-stat-icon"><Flame size={18} /></span>
+          <strong>{stats.streak}<i>{stats.streak === 1 ? ' day' : ' days'}</i></strong>
+          <small>Current streak · best {stats.best}</small>
+        </div>
+        <div className="jr-stat">
+          <span className="jr-stat-icon"><CalendarDays size={18} /></span>
+          <strong>{stats.week}</strong>
+          <small>In the last 7 days</small>
+        </div>
+      </div>
+
+      {/* ---------- Writing rhythm ---------- */}
+      <div className="jr-rhythm">
+        <div>
+          <div className="eyebrow">YOUR WRITING RHYTHM</div>
+          <p>
+            {stats.streak > 0
+              ? `You have written ${stats.streak} ${stats.streak === 1 ? 'day' : 'days'} in a row. Gentle consistency counts more than length.`
+              : 'There is no pressure to write every day. Even a sentence is a good start.'}
+          </p>
+        </div>
+        <div className="jr-heat" role="img" aria-label="Journal activity over the last 28 days">
+          {rhythm.map(cell => (
+            <span
+              key={cell.key}
+              className={`jr-heat-cell lvl-${Math.min(cell.count, 3)}`}
+              title={`${cell.label}: ${cell.count} ${cell.count === 1 ? 'reflection' : 'reflections'}`}
+            />
+          ))}
+        </div>
+      </div>
+
+      {/* ---------- Composer ---------- */}
+      <section className="jr-composer" ref={composerRef} aria-label="Write a reflection">
+        {editingId && (
+          <div className="jr-editing">
+            <Pencil size={14} /> You are editing an earlier reflection.
+            <button className="text-button" onClick={resetComposer}>Cancel editing</button>
+          </div>
+        )}
+
+        <div className="jr-templates" role="group" aria-label="Writing style">
+          {journalTemplates.map(item => {
+            const Icon = item.icon
+            return (
+              <button
+                key={item.id}
+                type="button"
+                className={`jr-chip ${template === item.id ? 'active' : ''}`}
+                aria-pressed={template === item.id}
+                onClick={() => applyTemplate(item.id)}
+              >
+                <Icon size={14} /> {item.label}
+              </button>
+            )
+          })}
+        </div>
+
+        <div className="jr-prompt">
+          <span className="jr-prompt-icon"><Sparkles size={17} /></span>
+          <div className="jr-prompt-text">
+            <small>A PROMPT, IF YOU WANT ONE</small>
+            <p>{journalPrompts[promptIndex]}</p>
+          </div>
+          <div className="jr-prompt-actions">
+            <button type="button" className="jr-icon-btn" aria-label="Show another prompt" onClick={() => setPromptIndex(index => (index + 1) % journalPrompts.length)}>
+              <Shuffle size={16} />
+            </button>
+            <button type="button" className="jr-ghost-btn" onClick={usePrompt}>Use prompt</button>
+          </div>
+        </div>
+
+        <input
+          className="jr-title"
+          value={title}
+          onChange={e => setTitle(e.target.value)}
+          placeholder="Give this reflection a title (optional)"
+          maxLength={90}
+          aria-label="Reflection title"
+        />
+
+        <textarea
+          ref={textRef}
+          className="jr-text"
+          value={text}
+          onChange={e => setText(e.target.value)}
+          placeholder="Start wherever you are..."
+          rows={9}
+          aria-label="Your reflection"
+        />
+
+        <div className="jr-meta">
+          <span className="jr-meta-label">How are you feeling?</span>
+          <div className="jr-moods" role="group" aria-label="Mood for this entry">
+            {MOODS.map(item => (
+              <button
+                key={item.name}
+                type="button"
+                className={`jr-mood ${mood === item.name ? 'active' : ''}`}
+                aria-pressed={mood === item.name}
+                onClick={() => setMood(mood === item.name ? '' : item.name)}
+              >
+                <span>{item.emoji}</span>{item.name}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        <div className="jr-meta">
+          <span className="jr-meta-label"><Tag size={13} /> What is it about?</span>
+          <div className="jr-tags" role="group" aria-label="Topics">
+            {stressors.map(item => (
+              <button
+                key={item}
+                type="button"
+                className={`jr-tag ${tags.includes(item) ? 'active' : ''}`}
+                aria-pressed={tags.includes(item)}
+                onClick={() => toggleTag(item)}
+              >
+                {item}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        <div className="jr-footer">
+          <div className="jr-status">
+            <span>{words} {words === 1 ? 'word' : 'words'}{words > 0 && ` · ${readMinutes} min read`}</span>
+            <small>
+              {editingId
+                ? 'Changes are saved when you press save.'
+                : text.trim() ? 'Draft saved automatically in this browser.' : 'Saved privately in this browser.'}
+            </small>
+          </div>
+          <div className="jr-footer-actions">
+            <button type="button" className="button button-outline" onClick={() => setFocus(true)}>
+              <Maximize2 size={15} /> Focus mode
+            </button>
+            {(text || title || mood || tags.length > 0) && (
+              <button type="button" className="button button-outline" onClick={resetComposer}>
+                {editingId ? 'Discard changes' : 'Clear'}
+              </button>
+            )}
+            <button type="button" className="button button-primary" disabled={!canSave} onClick={save}>
+              {editingId ? 'Update reflection' : 'Save reflection'} <Check size={15} />
+              <kbd className="jr-kbd" aria-hidden="true">⌘↵</kbd>
+            </button>
+          </div>
+        </div>
+
+        {justSaved && (
+          <p className="jr-toast" role="status"><Check size={15} /> Your reflection has been saved.</p>
+        )}
+      </section>
+
+      {/* ---------- Entries ---------- */}
+      <div className="section-heading" style={{ marginTop: 44 }}>
+        <div>
+          <div className="eyebrow">YOUR WRITING</div>
+          <h2>Previous reflections</h2>
+        </div>
+        {entries.length > 0 && (
+          <div className="jr-export">
+            <button type="button" className="text-button" onClick={exportText}><Download size={15} /> Export .txt</button>
+            <button type="button" className="text-button" onClick={exportJson}><Download size={15} /> Export .json</button>
+          </div>
+        )}
+      </div>
+
+      {entries.length === 0 ? (
+        <div className="jr-empty">
+          <span className="jr-empty-icon"><NotebookPen size={24} /></span>
+          <h3>Your reflections will appear here</h3>
+          <p>Write your first entry above. You can search, pin and revisit your writing at any time.</p>
+        </div>
+      ) : (
+        <>
+          <div className="jr-toolbar">
+            <label className="jr-search">
+              <Search size={16} />
+              <input
+                value={query}
+                onChange={e => setQuery(e.target.value)}
+                placeholder="Search your reflections"
+                aria-label="Search reflections"
+              />
+              {query && (
+                <button type="button" aria-label="Clear search" onClick={() => setQuery('')}><X size={15} /></button>
+              )}
+            </label>
+
+            <div className="jr-toolbar-row">
+              <div className="jr-seg" role="group" aria-label="Show">
+                <button type="button" className={filter === 'all' ? 'active' : ''} onClick={() => setFilter('all')}>All</button>
+                <button type="button" className={filter === 'pinned' ? 'active' : ''} onClick={() => setFilter('pinned')}><Pin size={13} /> Pinned</button>
+              </div>
+
+              <select className="jr-select" value={moodFilter} onChange={e => setMoodFilter(e.target.value)} aria-label="Filter by mood">
+                <option value="">Any mood</option>
+                {MOODS.map(item => <option key={item.name} value={item.name}>{item.emoji} {item.name}</option>)}
+              </select>
+
+              {allTags.length > 0 && (
+                <select className="jr-select" value={tagFilter} onChange={e => setTagFilter(e.target.value)} aria-label="Filter by topic">
+                  <option value="">Any topic</option>
+                  {allTags.map(item => <option key={item} value={item}>{item}</option>)}
+                </select>
+              )}
+
+              <select className="jr-select" value={sort} onChange={e => setSort(e.target.value as 'newest' | 'oldest')} aria-label="Sort order">
+                <option value="newest">Newest first</option>
+                <option value="oldest">Oldest first</option>
+              </select>
+
+              {hasFilters && (
+                <button
+                  type="button"
+                  className="text-button"
+                  onClick={() => { setQuery(''); setMoodFilter(''); setTagFilter(''); setFilter('all') }}
+                >
+                  Reset filters
+                </button>
+              )}
+            </div>
+          </div>
+
+          {visible.length === 0 ? (
+            <p className="jr-nomatch">No reflections match your search or filters.</p>
+          ) : groups.map(group => (
+            <div className="jr-group" key={group.label}>
+              <h3 className="jr-group-title">
+                {group.label === 'Pinned' && <Pin size={14} />} {group.label}
+                <span>{group.items.length}</span>
+              </h3>
+
+              <div className="jr-entries">
+                {group.items.map(entry => {
+                  const isOpen = expanded.includes(entry.id)
+                  const long = entry.text.length > 280 || entry.text.split('\n').length > 5
+                  const entryWords = wordCount(entry.text)
+
+                  return (
+                    <article className={`jr-entry ${entry.pinned ? 'pinned' : ''} ${editingId === entry.id ? 'editing' : ''}`} key={entry.id}>
+                      <div className="jr-entry-head">
+                        <div className="jr-entry-date">
+                          {entry.mood && <span className="jr-entry-mood" title={entry.mood}>{moodEmoji(entry.mood)}</span>}
+                          <div>
+                            <strong>{entry.title || 'Untitled reflection'}</strong>
+                            <small>
+                              {formatDate(entry.date)}
+                              {entry.edited && ' · edited'}
+                              {` · ${entryWords} ${entryWords === 1 ? 'word' : 'words'}`}
+                            </small>
+                          </div>
+                        </div>
+
+                        <div className="jr-entry-actions">
+                          <button type="button" className={`jr-icon-btn ${entry.pinned ? 'on' : ''}`} aria-label={entry.pinned ? 'Unpin reflection' : 'Pin reflection'} aria-pressed={Boolean(entry.pinned)} onClick={() => togglePin(entry.id)}>
+                            <Pin size={16} />
+                          </button>
+                          <button type="button" className="jr-icon-btn" aria-label="Edit reflection" onClick={() => startEdit(entry)}>
+                            <Pencil size={16} />
+                          </button>
+                          {pendingDelete === entry.id ? (
+                            <span className="jr-confirm">
+                              <button type="button" className="danger" onClick={() => removeEntry(entry.id)}>Delete</button>
+                              <button type="button" onClick={() => setPendingDelete(null)}>Cancel</button>
+                            </span>
+                          ) : (
+                            <button type="button" className="jr-icon-btn danger" aria-label="Delete reflection" onClick={() => setPendingDelete(entry.id)}>
+                              <Trash2 size={16} />
+                            </button>
+                          )}
+                        </div>
+                      </div>
+
+                      <p className={`jr-entry-text ${long && !isOpen ? 'clamped' : ''}`}>{entry.text}</p>
+
+                      {long && (
+                        <button type="button" className="text-button jr-more" onClick={() => toggleExpanded(entry.id)}>
+                          {isOpen ? 'Show less' : 'Read more'} <ChevronDown size={14} style={{ transform: isOpen ? 'rotate(180deg)' : 'none' }} />
+                        </button>
+                      )}
+
+                      {entry.tags && entry.tags.length > 0 && (
+                        <div className="jr-entry-tags">
+                          {entry.tags.map(tag => (
+                            <button type="button" key={tag} onClick={() => setTagFilter(tag)}>{tag}</button>
+                          ))}
+                        </div>
+                      )}
+                    </article>
+                  )
+                })}
+              </div>
+            </div>
+          ))}
+        </>
+      )}
+
+      <p className="disclaimer">
+        Your journal is stored only in this browser. Clearing site data or switching devices will
+        remove it, so consider exporting a backup now and then. Journaling supports reflection and
+        is not a substitute for professional care.
+      </p>
+
+      {/* ---------- Focus mode ---------- */}
+      {focus && createPortal(
+        <div className="jr-focus" role="dialog" aria-modal="true" aria-label="Focus mode">
+          <div className="jr-focus-inner">
+            <div className="jr-focus-top">
+              <span><Sparkles size={15} /> Focus mode</span>
+              <button type="button" className="jr-ghost-btn" onClick={() => setFocus(false)}>
+                <Minimize2 size={15} /> Exit <kbd className="jr-kbd">Esc</kbd>
+              </button>
+            </div>
+
+            <input
+              className="jr-focus-title"
+              value={title}
+              onChange={e => setTitle(e.target.value)}
+              placeholder="Untitled reflection"
+              maxLength={90}
+              aria-label="Reflection title"
+            />
+
+            <textarea
+              ref={focusTextRef}
+              className="jr-focus-text"
+              value={text}
+              onChange={e => setText(e.target.value)}
+              placeholder="Start wherever you are..."
+              aria-label="Your reflection"
+            />
+
+            <div className="jr-focus-bottom">
+              <span>{words} {words === 1 ? 'word' : 'words'}</span>
+              <button type="button" className="button button-primary" disabled={!canSave} onClick={save}>
+                {editingId ? 'Update reflection' : 'Save reflection'} <Check size={15} />
+              </button>
+            </div>
+          </div>
+        </div>,
+        document.body
+      )}
+    </div>
+  )
+}
+
+/* =====================================================================
+   PROGRESS
+===================================================================== */
+
+type RangeKey = 7 | 30 | 90 | 0
+
+const SERIES = [
+  { key: 'mood' as const, label: 'Mood', color: '#7046BD' },
+  { key: 'stress' as const, label: 'Stress', color: '#D0629B' },
+  { key: 'energy' as const, label: 'Energy', color: '#2FA38F' }
+]
+
+const DONUT_COLORS = ['#5B3A9E', '#8F6CC8', '#B99BF0', '#DDA3C6', '#C0568F']
+const HEAT_COLORS = ['#D0629B', '#E8B4D2', '#CDBBF3', '#9C74DC', '#6846A0']
+const WEEKDAYS = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun']
+
+const wellbeingScore = (record: CheckinRecord) =>
+  ((moodScore(record.mood) - 1) / 4) * 40 +
+  ((5 - record.stress) / 4) * 30 +
+  ((record.energy - 1) / 4) * 30
+
+function Delta({ value, invert, digits = 1 }: { value: number | null; invert?: boolean; digits?: number }) {
+  if (value === null) return null
+  if (Math.abs(value) < Math.pow(10, -digits) / 2) return <span className="pg-delta flat">— steady vs previous</span>
+  const good = invert ? value < 0 : value > 0
+  return (
+    <span className={`pg-delta ${good ? 'good' : 'warn'}`}>
+      {value > 0 ? '▲' : '▼'} {Math.abs(value).toFixed(digits)} vs previous
+    </span>
+  )
+}
+
+function ProgressCentre({ checkins, onCheckin, onNavigate }: {
+  checkins: CheckinRecord[]
+  onCheckin: () => void
+  onNavigate: (section: Section) => void
+}) {
+  const [range, setRange] = useState<RangeKey>(30)
+  const [show, setShow] = useState({ mood: true, stress: true, energy: true })
+  const [hover, setHover] = useState<number | null>(null)
+
+  const data = useMemo(() => {
+    const today = startOfDay(new Date())
+    const cutoff = range ? today.getTime() - (range - 1) * DAY : 0
+    const prevCutoff = range ? cutoff - range * DAY : 0
+    const stamp = (record: CheckinRecord) => new Date(record.date).getTime()
+
+    const current = checkins.filter(r => stamp(r) >= cutoff).sort((a, b) => stamp(a) - stamp(b))
+    const previous = range
+      ? checkins.filter(r => stamp(r) >= prevCutoff && stamp(r) < cutoff)
+      : []
+
+    const summarise = (list: CheckinRecord[]) => ({
+      mood: average(list.map(r => moodScore(r.mood))),
+      stress: average(list.map(r => r.stress)),
+      energy: average(list.map(r => r.energy)),
+      wellbeing: average(list.map(wellbeingScore))
+    })
+
+    const now = summarise(current)
+    const before = summarise(previous)
+    const diff = (a: number | null, b: number | null) => (a !== null && b !== null ? a - b : null)
+
+    // One point per day
+    const byDay = new Map<number, CheckinRecord[]>()
+    current.forEach(record => {
+      const key = startOfDay(new Date(record.date)).getTime()
+      byDay.set(key, [...(byDay.get(key) ?? []), record])
+    })
+    const days = Array.from(byDay.entries())
+      .sort((a, b) => a[0] - b[0])
+      .map(([t, list]) => ({
+        t,
+        count: list.length,
+        mood: average(list.map(r => moodScore(r.mood))) ?? 3,
+        stress: average(list.map(r => r.stress)) ?? 3,
+        energy: average(list.map(r => r.energy)) ?? 3
+      }))
+
+    const t0 = range ? cutoff : (days[0]?.t ?? today.getTime())
+    const t1 = today.getTime()
+
+    const moodCounts = MOODS.map(m => ({ ...m, count: current.filter(r => r.mood === m.name).length }))
+
+    // Weekday pattern
+    const weekday = WEEKDAYS.map((label, index) => {
+      const list = current.filter(r => (new Date(r.date).getDay() + 6) % 7 === index)
+      return { label, count: list.length, mood: average(list.map(r => moodScore(r.mood))) }
+    })
+
+    // Insights (most recent three vs the three before)
+    const desc = [...current].reverse()
+    const recent = desc.slice(0, 3)
+    const earlier = desc.slice(3, 6)
+    const mean = (list: number[]) => average(list) ?? 0
+    const insights: { title: string; message: string; icon: string; tone: 'good' | 'care' | 'calm' }[] = []
+
+    if (current.length >= 4) {
+      const dStress = mean(recent.map(r => r.stress)) - mean(earlier.map(r => r.stress))
+      const dEnergy = mean(recent.map(r => r.energy)) - mean(earlier.map(r => r.energy))
+      const dMood = mean(recent.map(r => moodScore(r.mood))) - mean(earlier.map(r => moodScore(r.mood)))
+
+      if (dStress <= -0.5) insights.push({ tone: 'good', icon: '🌿', title: 'Stress appears to be easing', message: 'Your three most recent check-ins show lower reported stress than the ones before. Consider which habits or circumstances may be helping.' })
+      else if (dStress >= 0.5) insights.push({ tone: 'care', icon: '💜', title: 'Your stress has been higher recently', message: 'Consider taking a manageable break, identifying current pressures and speaking with someone you trust.' })
+
+      if (dEnergy >= 0.5) insights.push({ tone: 'good', icon: '☀️', title: 'Your energy is improving', message: 'Notice whether rest, routines or daily activities might be supporting you.' })
+      else if (dEnergy <= -0.5) insights.push({ tone: 'care', icon: '🌙', title: 'Your energy has been lower recently', message: 'Make room for rest, regular meals, hydration and manageable activities. If low energy persists, consider professional advice.' })
+
+      if (dMood >= 0.5) insights.push({ tone: 'good', icon: '🌸', title: 'Your recorded mood has improved', message: 'Reflect on what may have contributed to this change.' })
+      else if (dMood <= -0.5) insights.push({ tone: 'care', icon: '💗', title: 'Your recorded mood has been lower', message: 'Give yourself space to reflect and consider reaching out for support.' })
+    }
+
+    const ranked = weekday.filter(d => d.mood !== null && d.count >= 2)
+    if (current.length >= 7 && ranked.length >= 3) {
+      const best = [...ranked].sort((a, b) => (b.mood ?? 0) - (a.mood ?? 0))[0]
+      const hardest = [...ranked].sort((a, b) => (a.mood ?? 0) - (b.mood ?? 0))[0]
+      if (best.label !== hardest.label && (best.mood ?? 0) - (hardest.mood ?? 0) >= 0.5) {
+        insights.push({
+          tone: 'calm',
+          icon: '📅',
+          title: `${best.label} tends to feel best, ${hardest.label} the hardest`,
+          message: 'Notice what is different about those days. Small changes to your routine may be worth exploring.'
+        })
+      }
+    }
+
+    if (insights.length === 0) {
+      insights.push({
+        tone: 'calm',
+        icon: '✨',
+        title: current.length >= 4 ? 'Your recent patterns look relatively steady' : 'Your personal insights are developing',
+        message: current.length >= 4
+          ? 'Your recent check-ins do not show a marked change compared with the previous records. Keep checking in to understand your experiences over time.'
+          : 'Record at least four check-ins to begin comparing your recent experiences with earlier ones.'
+      })
+    }
+
+    const recommendations: { title: string; text: string; icon: string }[] = []
+    if ((now.stress ?? 0) >= 4) recommendations.push({ icon: '🌿', title: 'Make space to decompress', text: 'Try five minutes of slow breathing, a quiet walk or a short break away from demanding tasks.' })
+    if (now.energy !== null && now.energy <= 2) recommendations.push({ icon: '🌙', title: 'Give yourself permission to rest', text: 'Consider a manageable routine, enough rest, hydration and regular meals.' })
+    if (current.some(r => r.mood === 'Low' || r.mood === 'Difficult')) recommendations.push({ icon: '💗', title: 'Make room for your feelings', text: 'Try writing down what has been on your mind or talking with someone you trust.' })
+    if (recommendations.length === 0) recommendations.push({ icon: '☀️', title: 'Keep building positive habits', text: 'Continue checking in and keeping routines that support your wellbeing.' })
+
+    return {
+      current,
+      now,
+      deltas: {
+        mood: diff(now.mood, before.mood),
+        stress: diff(now.stress, before.stress),
+        energy: diff(now.energy, before.energy),
+        wellbeing: diff(now.wellbeing, before.wellbeing),
+        count: range ? current.length - previous.length : null
+      },
+      days,
+      t0,
+      t1,
+      moodCounts,
+      weekday,
+      insights,
+      recommendations
+    }
+  }, [checkins, range])
+
+  const dates = useMemo(() => checkins.map(r => r.date), [checkins])
+  const streak = useMemo(() => currentStreak(dates), [dates])
+  const best = useMemo(() => longestStreak(dates), [dates])
+
+  const heatmap = useMemo(() => {
+    const byDay = new Map<string, number[]>()
+    checkins.forEach(r => byDay.set(dayKey(r.date), [...(byDay.get(dayKey(r.date)) ?? []), moodScore(r.mood)]))
+    const today = startOfDay(new Date())
+    const offset = (today.getDay() + 6) % 7
+    const start = new Date(today)
+    start.setDate(today.getDate() - (offset + 77))
+    return Array.from({ length: 84 }, (_, index) => {
+      const day = new Date(start)
+      day.setDate(start.getDate() + index)
+      const scores = byDay.get(day.toDateString())
+      return {
+        key: day.toDateString(),
+        future: day.getTime() > today.getTime(),
+        mood: scores ? average(scores) : null,
+        label: day.toLocaleDateString(undefined, { weekday: 'short', day: 'numeric', month: 'short' })
+      }
+    })
+  }, [checkins])
+
+  const assessments = useMemo(() => {
+    const all = loadRecords<AssessmentRecord>('mindspace-assessments')
+    const latest = new Map<string, AssessmentRecord>()
+    all.forEach(record => { if (!latest.has(record.assessmentId)) latest.set(record.assessmentId, record) })
+    return Array.from(latest.values())
+  }, [])
+
+  const journalCount = useMemo(() => {
+    const cutoff = range ? startOfDay(new Date()).getTime() - (range - 1) * DAY : 0
+    return loadRecords<JournalEntry>(JOURNAL_KEY).filter(e => new Date(e.date).getTime() >= cutoff).length
+  }, [range])
+
+  /* ---------- Chart geometry ---------- */
+
+  const W = 720
+  const H = 280
+  const PL = 34
+  const PR = 14
+  const PT = 14
+  const PB = 30
+  const { days, t0, t1 } = data
+  const cx = (t: number) => t1 === t0 ? PL + (W - PL - PR) / 2 : PL + ((t - t0) / (t1 - t0)) * (W - PL - PR)
+  const cy = (v: number) => PT + ((5 - v) / 4) * (H - PT - PB)
+
+  const paths = SERIES.map(series => {
+    const points = days.map(d => [cx(d.t), cy(d[series.key])] as [number, number])
+    return { ...series, points, d: smoothPath(points) }
+  })
+
+  const moodArea = paths[0].points.length > 1
+    ? `${paths[0].d} L${paths[0].points[paths[0].points.length - 1][0].toFixed(1)},${H - PB} L${paths[0].points[0][0].toFixed(1)},${H - PB} Z`
+    : ''
+
+  const xTicks = t1 === t0
+    ? [t0]
+    : [0, 1, 2, 3, 4].map(i => t0 + ((t1 - t0) * i) / 4)
+
+  const onPointer = (event: ReactPointerEvent<HTMLDivElement>) => {
+    if (!days.length) return
+    const rect = event.currentTarget.getBoundingClientRect()
+    const x = ((event.clientX - rect.left) / rect.width) * W
+    let nearest = 0
+    let distance = Infinity
+    days.forEach((d, index) => {
+      const gap = Math.abs(cx(d.t) - x)
+      if (gap < distance) { distance = gap; nearest = index }
+    })
+    setHover(nearest)
+  }
+
+  const hovered = hover !== null ? days[hover] : undefined
+
+  /* ---------- Derived display values ---------- */
+
+  const wb = data.now.wellbeing
+  const wbLabel = wb === null ? '—' : wb >= 75 ? 'Flourishing' : wb >= 55 ? 'Steady' : wb >= 35 ? 'Under strain' : 'Needs care'
+  const ringRadius = 52
+  const ringLength = 2 * Math.PI * ringRadius
+  const fmt = (value: number | null) => (value === null ? '—' : value.toFixed(1))
+  const moodLabel = (value: number | null) => value === null ? '' : MOODS.slice().sort((a, b) => Math.abs(a.score - value) - Math.abs(b.score - value))[0].name
+
+  const totalMoods = data.moodCounts.reduce((sum, m) => sum + m.count, 0)
+  let donutOffset = 0
+
+  const exportCsv = () => {
+    const rows = [['date', 'mood', 'stress', 'energy'], ...[...checkins].reverse().map(r => [r.date, r.mood, String(r.stress), String(r.energy)])]
+    downloadFile('mindspace-checkins.csv', rows.map(row => row.join(',')).join('\n'), 'text/csv')
+  }
+
+  const rangeLabel = range === 0 ? 'all time' : `the last ${range} days`
+  const empty = data.current.length === 0
+
+  return (
+    <div className="page-panel pg">
+      <div className="eyebrow">GROWTH & REFLECTION</div>
+      <h1>Your wellbeing journey</h1>
+      <p className="page-intro">
+        Your personal dashboard helps you notice patterns in your recorded experiences.
+        These numbers are reflections, not a diagnosis.
+      </p>
+
+      {/* ---------- Toolbar ---------- */}
+      <div className="pg-toolbar">
+        <div className="pg-range" role="group" aria-label="Time range">
+          {([7, 30, 90, 0] as RangeKey[]).map(value => (
+            <button
+              key={value}
+              type="button"
+              className={range === value ? 'active' : ''}
+              aria-pressed={range === value}
+              onClick={() => { setRange(value); setHover(null) }}
+            >
+              {value === 0 ? 'All' : `${value}d`}
+            </button>
+          ))}
+        </div>
+
+        <div className="pg-toolbar-actions">
+          <button type="button" className="button button-outline" onClick={exportCsv} disabled={checkins.length === 0}>
+            <Download size={15} /> Export CSV
+          </button>
+          <button type="button" className="button button-primary" onClick={onCheckin}>
+            <Heart size={15} /> New check-in
+          </button>
+        </div>
+      </div>
+
+      {empty ? (
+        <div className="coming-card" style={{ marginTop: 24 }}>
+          <div className="coming-icon"><Heart size={25} /></div>
+          <h3>No check-ins in this period yet</h3>
+          <p>Complete a mood check-in to start building your wellbeing dashboard.</p>
+          <button className="button button-primary" style={{ marginTop: 18 }} onClick={onCheckin}>
+            Start a check-in
+          </button>
+        </div>
+      ) : (
+        <>
+          {/* ---------- Hero + stats ---------- */}
+          <section className="pg-hero">
+            <div className="pg-hero-score">
+              <div className="pg-ring" role="img" aria-label={`Wellbeing index ${wb === null ? 'unavailable' : Math.round(wb)} out of 100`}>
+                <svg viewBox="0 0 128 128" aria-hidden="true">
+                  <circle className="pg-ring-track" cx="64" cy="64" r={ringRadius} />
+                  <circle
+                    className="pg-ring-bar"
+                    cx="64"
+                    cy="64"
+                    r={ringRadius}
+                    strokeDasharray={ringLength}
+                    strokeDashoffset={ringLength * (1 - (wb ?? 0) / 100)}
+                  />
+                </svg>
+                <div className="pg-ring-center">
+                  <strong>{wb === null ? '—' : Math.round(wb)}</strong>
+                  <span>of 100</span>
+                </div>
+              </div>
+              <div>
+                <span className="pg-level">{wbLabel}</span>
+                <h2>Wellbeing index</h2>
+                <p>
+                  A gentle blend of your mood, stress and energy across {rangeLabel}.
+                  It describes your check-ins only and is not a clinical measure.
+                </p>
+                <Delta value={data.deltas.wellbeing} digits={0} />
+              </div>
+            </div>
+
+            <div className="pg-hero-side">
+              <div className="pg-streak">
+                <Flame size={20} />
+                <div>
+                  <strong>{streak} {streak === 1 ? 'day' : 'days'}</strong>
+                  <small>check-in streak · best {best}</small>
+                </div>
+              </div>
+              <div className="pg-streak">
+                <NotebookPen size={20} />
+                <div>
+                  <strong>{journalCount}</strong>
+                  <small>{journalCount === 1 ? 'reflection' : 'reflections'} journaled</small>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <section className="pg-stats">
+            <div className="pg-stat">
+              <span className="pg-stat-icon"><CalendarDays size={18} /></span>
+              <small>Check-ins</small>
+              <strong>{data.current.length}</strong>
+              {data.deltas.count !== null && (
+                <span className={`pg-delta ${data.deltas.count >= 0 ? 'good' : 'flat'}`}>
+                  {data.deltas.count >= 0 ? '▲' : '▼'} {Math.abs(data.deltas.count)} vs previous
+                </span>
+              )}
+            </div>
+            <div className="pg-stat">
+              <span className="pg-stat-icon"><Heart size={18} /></span>
+              <small>Average mood</small>
+              <strong>{fmt(data.now.mood)}<i>/5</i></strong>
+              <span className="pg-stat-note">Mostly {moodLabel(data.now.mood).toLowerCase()}</span>
+              <Delta value={data.deltas.mood} />
+            </div>
+            <div className="pg-stat">
+              <span className="pg-stat-icon"><Activity size={18} /></span>
+              <small>Average stress</small>
+              <strong>{fmt(data.now.stress)}<i>/5</i></strong>
+              <span className="pg-stat-note">Lower is calmer</span>
+              <Delta value={data.deltas.stress} invert />
+            </div>
+            <div className="pg-stat">
+              <span className="pg-stat-icon"><Zap size={18} /></span>
+              <small>Average energy</small>
+              <strong>{fmt(data.now.energy)}<i>/5</i></strong>
+              <span className="pg-stat-note">Higher is more energised</span>
+              <Delta value={data.deltas.energy} />
+            </div>
+          </section>
+
+          {/* ---------- Trend chart ---------- */}
+          <section className="pg-card">
+            <div className="pg-card-head">
+              <div>
+                <div className="eyebrow">YOUR PATTERNS</div>
+                <h3>Mood, stress and energy over time</h3>
+              </div>
+              <div className="pg-toggles" role="group" aria-label="Chart series">
+                {SERIES.map(series => (
+                  <button
+                    key={series.key}
+                    type="button"
+                    className={show[series.key] ? 'active' : ''}
+                    aria-pressed={show[series.key]}
+                    style={{ '--c': series.color } as CSSProperties}
+                    onClick={() => setShow(current => ({ ...current, [series.key]: !current[series.key] }))}
+                  >
+                    <span className="pg-dot" /> {series.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div
+              className="pg-chart"
+              onPointerMove={onPointer}
+              onPointerDown={onPointer}
+              onPointerLeave={() => setHover(null)}
+            >
+              <svg viewBox={`0 0 ${W} ${H}`} role="img" aria-label="Line chart of mood, stress and energy">
+                <defs>
+                  <linearGradient id="pgMoodArea" x1="0" y1="0" x2="0" y2="1">
+                    <stop offset="0%" stopColor="#7046BD" stopOpacity=".26" />
+                    <stop offset="100%" stopColor="#7046BD" stopOpacity="0" />
+                  </linearGradient>
+                </defs>
+
+                {[1, 2, 3, 4, 5].map(v => (
+                  <g key={v}>
+                    <line className="pg-grid" x1={PL} x2={W - PR} y1={cy(v)} y2={cy(v)} />
+                    <text className="pg-axis" x={PL - 10} y={cy(v) + 4} textAnchor="end">{v}</text>
+                  </g>
+                ))}
+
+                {xTicks.map((t, index) => (
+                  <text
+                    key={t}
+                    className="pg-axis"
+                    x={cx(t)}
+                    y={H - 8}
+                    textAnchor={xTicks.length === 1 ? 'middle' : index === 0 ? 'start' : index === xTicks.length - 1 ? 'end' : 'middle'}
+                  >
+                    {new Date(t).toLocaleDateString(undefined, { day: 'numeric', month: 'short' })}
+                  </text>
+                ))}
+
+                {show.mood && moodArea && <path d={moodArea} fill="url(#pgMoodArea)" />}
+
+                {paths.map(series => show[series.key] && (
+                  <g key={series.key}>
+                    {series.d && <path className="pg-line" d={series.d} stroke={series.color} />}
+                    {days.length <= 45 && series.points.map(([x, y], index) => (
+                      <circle key={index} className="pg-point" cx={x} cy={y} r={hover === index ? 5.5 : 3.4} stroke={series.color} />
+                    ))}
+                  </g>
+                ))}
+
+                {hovered && <line className="pg-guide" x1={cx(hovered.t)} x2={cx(hovered.t)} y1={PT} y2={H - PB} />}
+              </svg>
+
+              {hovered && (
+                <div
+                  className="pg-tooltip"
+                  style={{ left: `${Math.min(Math.max((cx(hovered.t) / W) * 100, 14), 86)}%` }}
+                >
+                  <strong>{new Date(hovered.t).toLocaleDateString(undefined, { weekday: 'short', day: 'numeric', month: 'short' })}</strong>
+                  {SERIES.map(series => show[series.key] && (
+                    <span key={series.key}>
+                      <i style={{ background: series.color }} /> {series.label}
+                      <b>{hovered[series.key].toFixed(1)}</b>
+                    </span>
+                  ))}
+                  <small>{hovered.count} {hovered.count === 1 ? 'check-in' : 'check-ins'}</small>
+                </div>
+              )}
+            </div>
+            <p className="pg-note">Scores run from 1 to 5. Mood: 5 is good. Stress: 5 is high. Days with several check-ins show their average.</p>
+          </section>
+
+          {/* ---------- Mood mix + weekday pattern ---------- */}
+          <div className="pg-two">
+            <section className="pg-card">
+              <div className="eyebrow">EMOTIONAL AWARENESS</div>
+              <h3>Your mood mix</h3>
+
+              <div className="pg-donut-wrap">
+                <div className="pg-donut" role="img" aria-label="Mood distribution">
+                  <svg viewBox="0 0 128 128" aria-hidden="true">
+                    <circle className="pg-donut-track" cx="64" cy="64" r="48" />
+                    {data.moodCounts.map((item, index) => {
+                      if (!item.count) return null
+                      const length = (item.count / totalMoods) * 2 * Math.PI * 48
+                      const segment = (
+                        <circle
+                          key={item.name}
+                          className="pg-donut-seg"
+                          cx="64"
+                          cy="64"
+                          r="48"
+                          stroke={DONUT_COLORS[index]}
+                          strokeDasharray={`${Math.max(length - 2, 0.5)} ${2 * Math.PI * 48}`}
+                          strokeDashoffset={-donutOffset}
+                        />
+                      )
+                      donutOffset += length
+                      return segment
+                    })}
+                  </svg>
+                  <div className="pg-donut-center">
+                    <strong>{totalMoods}</strong>
+                    <span>check-ins</span>
+                  </div>
+                </div>
+
+                <ul className="pg-legend">
+                  {data.moodCounts.map((item, index) => (
+                    <li key={item.name}>
+                      <span className="pg-dot" style={{ background: DONUT_COLORS[index] }} />
+                      <span>{item.emoji} {item.name}</span>
+                      <b>{item.count}</b>
+                      <small>{totalMoods ? Math.round((item.count / totalMoods) * 100) : 0}%</small>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            </section>
+
+            <section className="pg-card">
+              <div className="eyebrow">WEEKLY RHYTHM</div>
+              <h3>Average mood by weekday</h3>
+
+              <div className="pg-week" role="img" aria-label="Average mood by weekday">
+                {data.weekday.map(day => (
+                  <div className="pg-week-col" key={day.label} title={day.mood === null ? 'No check-ins' : `${day.mood.toFixed(1)} / 5 across ${day.count} check-ins`}>
+                    <b>{day.mood === null ? '' : day.mood.toFixed(1)}</b>
+                    <div className="pg-week-track">
+                      <div
+                        className="pg-week-bar"
+                        style={{ height: day.mood === null ? 0 : `${(day.mood / 5) * 100}%` }}
+                      />
+                    </div>
+                    <small>{day.label}</small>
+                  </div>
+                ))}
+              </div>
+              <p className="pg-note">Higher bars mean a more positive average mood on that day.</p>
+            </section>
+          </div>
+
+          {/* ---------- Heatmap ---------- */}
+          <section className="pg-card">
+            <div className="pg-card-head">
+              <div>
+                <div className="eyebrow">CONSISTENCY</div>
+                <h3>Your last 12 weeks</h3>
+              </div>
+              <div className="pg-heat-legend" aria-hidden="true">
+                <span>Difficult</span>
+                {HEAT_COLORS.map(color => <i key={color} style={{ background: color }} />)}
+                <span>Good</span>
+              </div>
+            </div>
+
+            <div className="pg-heat-wrap">
+              <div className="pg-heat-days" aria-hidden="true">
+                {WEEKDAYS.map((day, index) => <span key={day}>{index % 2 === 0 ? day : ''}</span>)}
+              </div>
+              <div className="pg-heat">
+                {heatmap.map(cell => (
+                  <span
+                    key={cell.key}
+                    className={`pg-heat-cell ${cell.future ? 'future' : ''}`}
+                    title={cell.future ? '' : `${cell.label}: ${cell.mood === null ? 'no check-in' : `mood ${cell.mood.toFixed(1)} / 5`}`}
+                    style={cell.mood === null ? undefined : { background: HEAT_COLORS[Math.min(Math.max(Math.round(cell.mood) - 1, 0), 4)] }}
+                  />
+                ))}
+              </div>
+            </div>
+          </section>
+
+          {/* ---------- Insights ---------- */}
+          <div className="section-heading" style={{ marginTop: 40 }}>
+            <div>
+              <div className="eyebrow">YOUR PERSONAL REFLECTION</div>
+              <h2>Insights from your check-ins</h2>
+            </div>
+            <Sparkles size={22} />
+          </div>
+
+          <div className="feature-grid">
+            {data.insights.map(insight => (
+              <div className={`feature-card pg-insight ${insight.tone}`} key={insight.title}>
+                <div className="pg-insight-icon">{insight.icon}</div>
+                <h3>{insight.title}</h3>
+                <p>{insight.message}</p>
+              </div>
+            ))}
+          </div>
+
+          <div className="section-heading" style={{ marginTop: 40 }}>
+            <div>
+              <div className="eyebrow">SMALL STEPS MATTER</div>
+              <h2>Suggestions for you</h2>
+            </div>
+            <Heart size={22} />
+          </div>
+
+          <div className="feature-grid">
+            {data.recommendations.map(item => (
+              <div className="feature-card" key={item.title}>
+                <div className="pg-insight-icon">{item.icon}</div>
+                <h3>{item.title}</h3>
+                <p>{item.text}</p>
+                <button className="text-button" onClick={() => onNavigate('Self-Care')}>
+                  Explore self-care <ArrowRight size={15} />
+                </button>
+              </div>
+            ))}
+          </div>
+        </>
+      )}
+
+      {/* ---------- Assessments snapshot ---------- */}
+      {assessments.length > 0 && (
+        <>
+          <div className="section-heading" style={{ marginTop: 40 }}>
+            <div>
+              <div className="eyebrow">SCREENING SNAPSHOT</div>
+              <h2>Latest assessments</h2>
+            </div>
+            <button className="text-button" onClick={() => onNavigate('Assessments')}>
+              Open Assessment Centre <ArrowRight size={15} />
+            </button>
+          </div>
+
+          <div className="pg-assess">
+            {assessments.map(record => (
+              <div className="pg-assess-card" key={record.assessmentId}>
+                <strong>{record.title}</strong>
+                <span>{record.interpretation}</span>
+                <div className="pg-assess-score">
+                  <b>{record.score}<i>/{record.maximum}</i></b>
+                  <span className="pg-mini-bar"><span style={{ width: `${(record.score / record.maximum) * 100}%` }} /></span>
+                </div>
+                <small>{new Date(record.date).toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' })}</small>
+              </div>
+            ))}
+          </div>
+        </>
+      )}
+
+      <p className="disclaimer" style={{ marginTop: 28 }}>
+        These summaries describe only the check-ins you have recorded. They do not establish
+        causes, predict mental health conditions or replace professional assessment. If you are
+        worried about how you feel, please consider speaking with a qualified professional.
+      </p>
+    </div>
+  )
+}
 
 type AssessmentId = 'phq9' | 'gad7' | 'stress' | 'who5'
 

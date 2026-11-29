@@ -1,0 +1,243 @@
+.ms-audio {
+  position: fixed;
+  right: 24px;
+  bottom: 24px;
+  z-index: 1000;
+  font-family: inherit;
+}
+
+.ms-audio-trigger {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 11px 16px;
+  min-width: 225px;
+  border: 1px solid rgba(255,255,255,.65);
+  border-radius: 18px;
+  background: rgba(255,255,255,.78);
+  backdrop-filter: blur(22px);
+  -webkit-backdrop-filter: blur(22px);
+  color: #40345c;
+  box-shadow: 0 8px 32px rgba(55,35,90,.13);
+  cursor: pointer;
+  transition: transform .25s ease, box-shadow .25s ease;
+}
+
+.ms-audio-trigger:hover {
+  transform: translateY(-3px);
+  box-shadow: 0 12px 35px rgba(55,35,90,.19);
+}
+
+.ms-audio-trigger-icon {
+  display: grid;
+  place-items: center;
+  width: 38px;
+  height: 38px;
+  border-radius: 13px;
+  background: linear-gradient(135deg, #e8dafa, #d9e6ff);
+  color: #7554a4;
+}
+
+.ms-audio-trigger-text {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 3px;
+}
+
+.ms-audio-trigger-text strong {
+  font-size: 13px;
+}
+
+.ms-audio-trigger-text small {
+  font-size: 10px;
+  color: #847b91;
+}
+
+.ms-audio-panel {
+  width: 330px;
+  margin-bottom: 12px;
+  padding: 20px;
+  border: 1px solid rgba(255,255,255,.7);
+  border-radius: 22px;
+  background: rgba(255,255,255,.91);
+  backdrop-filter: blur(28px);
+  -webkit-backdrop-filter: blur(28px);
+  box-shadow: 0 15px 55px rgba(55,35,90,.17);
+  color: #40345c;
+  animation: ms-audio-enter .25s ease;
+}
+
+@keyframes ms-audio-enter {
+  from {
+    opacity: 0;
+    transform: translateY(12px) scale(.97);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.ms-audio-heading {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: 20px;
+}
+
+.ms-audio-eyebrow {
+  font-size: 9px;
+  letter-spacing: 1.7px;
+  color: #987bb9;
+  font-weight: 700;
+}
+
+.ms-audio-heading h3 {
+  font-size: 19px;
+  margin: 5px 0 0;
+  font-weight: 650;
+}
+
+.ms-audio-close {
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  border: 0;
+  border-radius: 10px;
+  background: #f1edf7;
+  color: #675778;
+  cursor: pointer;
+}
+
+.ms-audio-section {
+  display: flex;
+  flex-direction: column;
+  gap: 11px;
+}
+
+.ms-audio-label {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  font-size: 12px;
+  font-weight: 650;
+  color: #645278;
+}
+
+.ms-audio-section select {
+  width: 100%;
+  padding: 11px 12px;
+  border: 1px solid #e8e0f0;
+  border-radius: 11px;
+  background: rgba(248,245,252,.9);
+  color: #514365;
+  font: inherit;
+  font-size: 12px;
+  outline: none;
+}
+
+.ms-audio-section select:focus {
+  border-color: #a78acb;
+}
+
+.ms-audio-controls {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.ms-audio-play {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  border: 0;
+  border-radius: 10px;
+  padding: 9px 12px;
+  background: linear-gradient(135deg, #e9def8, #e1eafa);
+  color: #654d88;
+  font-size: 11px;
+  font-weight: 650;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.ms-audio-play:disabled {
+  opacity: .4;
+  cursor: not-allowed;
+}
+
+.ms-audio-volume {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  color: #847397;
+  flex: 1;
+  min-width: 0;
+}
+
+.ms-audio-volume input {
+  width: 100%;
+  min-width: 0;
+  accent-color: #9b7ac4;
+  cursor: pointer;
+}
+
+.ms-audio-volume-caption {
+  text-align: right;
+  font-size: 10px;
+  color: #93879e;
+}
+
+.ms-audio-divider {
+  height: 1px;
+  background: #eee8f3;
+  margin: 19px 0;
+}
+
+.ms-audio-stop {
+  width: 100%;
+  margin-top: 19px;
+  padding: 10px;
+  border: 1px solid #eee5f3;
+  border-radius: 11px;
+  background: transparent;
+  color: #806b91;
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.ms-audio-stop:hover {
+  background: #f7f1fa;
+}
+
+.ms-audio-note {
+  margin: 13px 0 0;
+  text-align: center;
+  color: #9b8da6;
+  font-size: 10px;
+}
+
+@media (max-width: 600px) {
+  .ms-audio {
+    right: 14px;
+    bottom: 14px;
+  }
+
+  .ms-audio-panel {
+    width: min(330px, calc(100vw - 28px));
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ms-audio-panel {
+    animation: none;
+  }
+
+  .ms-audio-trigger {
+    transition: none;
+  }
+}

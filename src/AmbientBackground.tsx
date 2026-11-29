@@ -1,90 +1,77 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useRef } from 'react'
 import type { CSSProperties } from 'react'
-import './ambient.css'
 
-/**
- * AmbientBackground
- * A calm, slow-moving backdrop: five drifting colour fields, a few
- * rising motes and a barely-there grain. It sits behind all content
- * (fixed, non-interactive) and only animates `transform` and `opacity`,
- * so it stays smooth and cheap.
- *
- * Usage: <AmbientBackground section={active} />
- */
-
-type Tone = 'default' | 'calm' | 'warm' | 'bright' | 'dusk'
-
-// Each section nudges the palette very slightly. Hues stay inside the
-// MindSpace purple family so the shift is felt, not noticed.
-const toneBySection: Record<string, Tone> = {
-  Overview: 'default',
-  'My Wellbeing': 'warm',
-  Discover: 'bright',
-  Assessments: 'calm',
-  'Psychology in Real Life': 'dusk',
-  'Self-Care': 'calm',
-  Journal: 'dusk',
-  Learn: 'bright',
-  Progress: 'bright',
-  'Get Support': 'warm'
+const HUES: Record<string, number> = {
+  Overview: 265,
+  'My Wellbeing': 320,
+  Discover: 245,
+  Assessments: 285,
+  'Psychology in Real Life': 230,
+  'Self-Care': 170,
+  Journal: 300,
+  Learn: 215,
+  Progress: 255,
+  'Get Support': 335
 }
 
-// Small seeded generator so motes are stable between renders.
-const seeded = (seed: number) => {
-  let s = seed
-  return () => {
-    s = (s * 16807) % 2147483647
-    return (s - 1) / 2147483646
-  }
-}
+const FACES = ['front', 'back', 'right', 'left', 'top', 'bottom']
 
-const MOTE_COUNT = 14
+export default function AmbientBackground({ section }: { section: string }) {
+  const ref = useRef<HTMLDivElement>(null)
 
-export default function AmbientBackground({ section = 'Overview' }: { section?: string }) {
-  const [paused, setPaused] = useState(false)
-
-  // Stop animating when the tab is hidden to save battery.
+  // Mouse parallax (skipped when the user prefers reduced motion)
   useEffect(() => {
-    const onChange = () => setPaused(document.hidden)
-    document.addEventListener('visibilitychange', onChange)
-    return () => document.removeEventListener('visibilitychange', onChange)
-  }, [])
-
-  const motes = useMemo(() => {
-    const random = seeded(42)
-    return Array.from({ length: MOTE_COUNT }, (_, index) => ({
-      id: index,
-      style: {
-        '--x': `${Math.round(random() * 100)}%`,
-        '--size': `${(3 + random() * 5).toFixed(1)}px`,
-        '--dur': `${Math.round(26 + random() * 26)}s`,
-        '--delay': `${-Math.round(random() * 40)}s`,
-        '--sway': `${Math.round(-40 + random() * 80)}px`,
-        '--peak': (0.28 + random() * 0.3).toFixed(2)
-      } as CSSProperties
-    }))
+    const el = ref.current
+    if (!el || window.matchMedia('(prefers-reduced-motion: reduce)').matches) return
+    let frame = 0
+    const onMove = (e: PointerEvent) => {
+      cancelAnimationFrame(frame)
+      frame = requestAnimationFrame(() => {
+        el.style.setProperty('--mx', (e.clientX / window.innerWidth - 0.5).toFixed(3))
+        el.style.setProperty('--my', (e.clientY / window.innerHeight - 0.5).toFixed(3))
+      })
+    }
+    window.addEventListener('pointermove', onMove, { passive: true })
+    return () => {
+      cancelAnimationFrame(frame)
+      window.removeEventListener('pointermove', onMove)
+    }
   }, [])
 
   return (
     <div
+      ref={ref}
       className="ambient"
-      data-tone={toneBySection[section] ?? 'default'}
-      data-paused={paused}
       aria-hidden="true"
+      style={{ '--ms-hue': HUES[section] ?? 265 } as CSSProperties}
     >
-      <span className="ambient-orb orb-a" />
-      <span className="ambient-orb orb-b" />
-      <span className="ambient-orb orb-c" />
-      <span className="ambient-orb orb-d" />
-      <span className="ambient-orb orb-e" />
-
-      <div className="ambient-motes">
-        {motes.map(mote => (
-          <span key={mote.id} className="ambient-mote" style={mote.style} />
-        ))}
+      <div className="amb-aurora">
+        <i className="amb-blob b1" />
+        <i className="amb-blob b2" />
+        <i className="amb-blob b3" />
       </div>
 
-      <span className="ambient-grain" />
+      <div className="amb-scene">
+        <div className="amb-stage">
+          <div className="amb-floor" />
+
+          <i className="amb-orb o1" />
+          <i className="amb-orb o2" />
+          <i className="amb-orb o3" />
+
+          <i className="amb-ring r1" />
+          <i className="amb-ring r2" />
+
+          {['c1', 'c2', 'c3'].map(c => (
+            <div key={c} className={`amb-cube ${c}`}>
+              {FACES.map(f => <span key={f} className={`face ${f}`} />)}
+            </div>
+          ))}
+        </div>
+      </div>
+
+      <div className="amb-noise" />
+      <div className="amb-vignette" />
     </div>
   )
 }
